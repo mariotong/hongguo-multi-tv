@@ -21,11 +21,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -35,6 +37,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.DESKTOP_CHROME_USER_AGENT
+import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -44,6 +47,20 @@ fun WebLoginDialog(vm: AppViewModel) {
     val site = login.site
     key(site) {
         var pageError by remember { mutableStateOf("") }
+        LaunchedEffect(site, login.localOnly) {
+            while (true) {
+                delay(1_500L)
+                val cookies = runCatching {
+                    val cm = CookieManager.getInstance()
+                    cm.flush()
+                    cm.getCookie(site.cookieUrl)
+                }.getOrNull()
+                if (site.cookiesForImport(cookies) != null) {
+                    vm.finishWebLogin(cookies)
+                    break
+                }
+            }
+        }
         Dialog(onDismissRequest = vm::closeWebLogin, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Column(
                 Modifier.widthIn(max = 1000.dp).fillMaxWidth(0.95f).fillMaxHeight(0.94f)
@@ -98,6 +115,33 @@ fun WebLoginDialog(vm: AppViewModel) {
                                         pageError = "请使用本站提供的登录方式。"
                                     } else {
                                         pageError = ""
+                                    }
+                                }
+
+                                override fun onPageFinished(view: WebView, url: String?) {
+                                    if (site == WebLoginSite.DOUYIN) {
+                                        view.evaluateJavascript(
+                                            """
+                                            (function(){
+                                              if (window.__autoLoginClickStarted) return;
+                                              window.__autoLoginClickStarted = true;
+                                              let tries = 0;
+                                              const timer = setInterval(() => {
+                                                tries++;
+                                                if (tries > 20) { clearInterval(timer); return; }
+                                                const hasQr = document.querySelector('img[alt*="二维码"], [class*="qrcode"], [class*="scan-code"], #login-pannel');
+                                                if (hasQr && hasQr.offsetParent !== null) { clearInterval(timer); return; }
+                                                const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                                                const loginBtn = btns.find(b => (b.textContent || '').trim() === '登录' && b.offsetParent !== null);
+                                                if (loginBtn) {
+                                                  loginBtn.click();
+                                                  clearInterval(timer);
+                                                }
+                                              }, 400);
+                                            })();
+                                            """.trimIndent(),
+                                            null,
+                                        )
                                     }
                                 }
 
