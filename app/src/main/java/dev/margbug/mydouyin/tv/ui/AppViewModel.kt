@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.net.wifi.WifiManager
 import android.os.SystemClock
+import android.webkit.CookieManager
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -26,6 +27,8 @@ import dev.margbug.mydouyin.tv.core.CoreRuntime
 import dev.margbug.mydouyin.tv.core.CoreStart
 import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.DiskEntry
+import dev.margbug.mydouyin.tv.core.DouyinLocalLoginRequiredException
+import dev.margbug.mydouyin.tv.core.DouyinWebWriter
 import dev.margbug.mydouyin.tv.core.ErrorAction
 import dev.margbug.mydouyin.tv.core.ErrorDetail
 import dev.margbug.mydouyin.tv.core.FeedPage
@@ -42,6 +45,7 @@ import dev.margbug.mydouyin.tv.core.OpenApiConfig
 import dev.margbug.mydouyin.tv.core.OpenApiPrefs
 import dev.margbug.mydouyin.tv.core.UiModePref
 import dev.margbug.mydouyin.tv.core.PairRequest
+import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QrStart
@@ -159,7 +163,13 @@ data class SearchUi(
 
 data class LoginUi(val mode: Mode, val start: Load<QrStart> = Load.Loading, val message: String = "")
 
-internal data class WebLoginUi(val site: WebLoginSite, val importing: Boolean = false, val error: String = "")
+internal data class WebLoginUi(
+    val site: WebLoginSite,
+    val importing: Boolean = false,
+    val error: String = "",
+    val localOnly: Boolean = false,
+    val pendingAction: (() -> Unit)? = null,
+)
 
 data class PairUi(val peer: CompanionPeer, val code: String = "", val busy: Boolean = false, val error: String = "")
 
@@ -300,6 +310,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var loginJob: Job? = null
     internal var webLogin by mutableStateOf<WebLoginUi?>(null)
         private set
+    private val douyinWriter by lazy { DouyinWebWriter(getApplication()) }
     var companion by mutableStateOf(CompanionStatus())
         private set
     var peers by mutableStateOf<Load<List<CompanionPeer>>?>(null)
@@ -1292,6 +1303,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun usesLocalDouyinWriter(source: Mode, action: InteractAction): Boolean =
+        isRemoteOpenApi && source == Mode.DOUYIN &&
+            (action == InteractAction.LIKE || action == InteractAction.COLLECT || action == InteractAction.FOLLOW)
+
+    internal fun openLocalDouyinWebLogin(pending: (() -> Unit)? = null) {
+        closeLogin()
+        webLogin = WebLoginUi(WebLoginSite.DOUYIN, localOnly = true, pendingAction = pending)
+    }
+
     fun toggleDetailAction(action: InteractAction) {
         val d = detail ?: return
         val det = d.load.valueOrNull ?: return
@@ -1301,9 +1321,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             InteractAction.FOLLOW -> !det.followed
             else -> true
         }
+        val req = InteractRequest(card.source, card.id, action, target, card.authorId)
+        if (usesLocalDouyinWriter(card.source, action)) {
+            val base = PlayActions(canCollect = true, collected = det.collected, canFollow = true, followed = det.followed)
+            viewModelScope.launch {
+                runCatching { douyinWriter.interact(req, base) }
+                    .onSuccess { a ->
+                        detail = detail?.copy(load = Load.Ready(det.copy(collected = a.collected, followed = a.followed)))
+                        showToast(actionToast(action, a))
+                    }
+                    .onFailure { err ->
+                        if (err is DouyinLocalLoginRequiredException) {
+                            showToast(err.message ?: "请先在本机扫码登录抖音", ToastLevel.WARN)
+                            openLocalDouyinWebLogin { toggleDetailAction(action) }
+                        } else {
+                            showError(err)
+                        }
+                    }
+            }
+            return
+        }
         val c = client ?: return
         viewModelScope.launch {
-            runCatching { c.interact(InteractRequest(card.source, card.id, action, target, card.authorId)) }
+            runCatching { c.interact(req) }
                 .onSuccess { a -> detail = detail?.copy(load = Load.Ready(det.copy(collected = a.collected, followed = a.followed))) }
                 .onFailure(::showError)
         }
@@ -1616,7 +1656,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun interact(action: InteractAction) {
         val s = playback.session ?: return
-        val c = client ?: return
         val current = s.actions
         val target = when (action) {
             InteractAction.LIKE -> !current.liked
@@ -1624,8 +1663,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             InteractAction.FOLLOW -> !current.followed
             else -> true
         }
+        val req = InteractRequest(s.source, s.id, action, target, authorIdOf(s), s.currentEpisodeIndex)
+        if (usesLocalDouyinWriter(s.source, action)) {
+            viewModelScope.launch {
+                runCatching { douyinWriter.interact(req, current) }
+                    .onSuccess { a ->
+                        if (playback.session?.sessionId == s.sessionId) playback.updateActions(a)
+                        showToast(actionToast(action, a))
+                    }
+                    .onFailure { err ->
+                        if (err is DouyinLocalLoginRequiredException) {
+                            showToast(err.message ?: "请先在本机扫码登录抖音", ToastLevel.WARN)
+                            openLocalDouyinWebLogin { interact(action) }
+                        } else {
+                            showError(err)
+                        }
+                    }
+            }
+            return
+        }
+        val c = client ?: return
         viewModelScope.launch {
-            runCatching { c.interact(InteractRequest(s.source, s.id, action, target, authorIdOf(s), s.currentEpisodeIndex)) }
+            runCatching { c.interact(req) }
                 .onSuccess { a ->
                     if (playback.session?.sessionId == s.sessionId) playback.updateActions(a)
                     showToast(actionToast(action, a))
@@ -1867,7 +1926,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     internal fun finishWebLogin(cookieHeader: String?) {
         val current = webLogin ?: return
-        val c = client ?: return
         if (current.importing) return
         val cookies = current.site.cookiesForImport(cookieHeader)
         if (cookies == null) {
@@ -1875,6 +1933,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
+        if (current.localOnly) {
+            runCatching { CookieManager.getInstance().flush() }
+            douyinWriter.resetPage()
+            val pending = current.pendingAction
+            webLogin = null
+            showToast(if (pending != null) "本机抖音登录成功，正在执行操作…" else "本机抖音登录成功")
+            val c = client
+            if (c != null && auth.modes[current.site.mode.id]?.signedIn != true) {
+                viewModelScope.launch {
+                    runCatching { c.importAuth(current.site.mode, cookies) }.onSuccess { res ->
+                        if (res.signedIn) {
+                            auth = auth.copy(modes = auth.modes + (current.site.mode.id to res))
+                            modes = modes.map { if (it.id == current.site.mode) it.copy(signedIn = true, needsLogin = false) else it }
+                            refreshAuth()
+                            loadModes()
+                            invalidateMode(current.site.mode)
+                        }
+                    }
+                }
+            }
+            pending?.invoke()
+            return
+        }
+
+        val c = client ?: return
         val m = current.site.mode
         webLogin = current.copy(importing = true, error = "")
         viewModelScope.launch {
@@ -2132,6 +2215,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         playback.close()
+        douyinWriter.close()
         bridge?.stop()
         localBridge?.stop()
         CoreRuntime.stop()

@@ -50,8 +50,18 @@ fun WebLoginDialog(vm: AppViewModel) {
                     .background(TvColors.surface, RoundedCornerShape(20.dp)).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("登录 ${vm.modeInfo(site.mode).label}", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
-                Text("请在网页中登录并完成验证，然后点「完成登录」。", style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
+                val title = if (login.localOnly) {
+                    "本机${vm.modeInfo(site.mode).label}扫码（启用点赞 / 收藏 / 关注）"
+                } else {
+                    "登录 ${vm.modeInfo(site.mode).label}"
+                }
+                val subtitle = if (login.localOnly) {
+                    "请用抖音 App 扫码登录本机 WebView（仅用于本机点赞/收藏/关注，不会踢出登录态），完成后点「完成登录」。"
+                } else {
+                    "请在网页中登录并完成验证，然后点「完成登录」。"
+                }
+                Text(title, style = MaterialTheme.typography.titleLarge, color = TvColors.text)
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim)
                 AndroidView<View>(
                     factory = { context ->
                         val view = try {
@@ -72,6 +82,8 @@ fun WebLoginDialog(vm: AppViewModel) {
                             settings.allowFileAccess = false
                             settings.allowContentAccess = false
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            CookieManager.getInstance().setAcceptCookie(true)
+                            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                             webChromeClient = WebChromeClient()
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -118,7 +130,11 @@ fun WebLoginDialog(vm: AppViewModel) {
                     } else {
                         PillButton("关闭", vm::closeWebLogin)
                         PillButton("完成登录", {
-                            val cookies = runCatching { CookieManager.getInstance().getCookie(site.cookieUrl) }.getOrNull()
+                            val cookies = runCatching {
+                                val cm = CookieManager.getInstance()
+                                cm.flush()
+                                cm.getCookie(site.cookieUrl)
+                            }.getOrNull()
                             vm.finishWebLogin(cookies)
                         }, selected = true)
                     }
