@@ -147,7 +147,18 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
             }
         }
         if (cards.isEmpty()) {
-            StatusMessage("这里还没有内容")
+            val authTabs = setOf("subs", "follow", "following", "dynamic", "favorites", "likes", "history")
+            val signedIn = vm.modes.firstOrNull { it.id == mode }?.signedIn == true || vm.auth.modes[mode.id]?.signedIn == true
+            if (mode != Mode.HONGGUO && tab.id in authTabs && !signedIn) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Text("尚未登录 ${mode.fallbackLabel}，登录后可查看「${tab.title}」", style = MaterialTheme.typography.titleMedium, color = TvColors.textDim)
+                        PillButton("去登录", { vm.startLogin(mode) })
+                    }
+                }
+            } else {
+                StatusMessage("这里还没有内容")
+            }
             return@Column
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -230,6 +241,7 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                                 },
                                 restoreFocus = vm.restoreFocusKey == focusKey || (i == 0 && vm.restoreFocusKey == FOCUS_FIRST),
                                 onRestored = { vm.restoreFocusKey = null },
+                                blockRightFocus = isTv && ((j + 1) % perRow(s) == 0 || j == s.cards.lastIndex),
                             )
                         }
                         if (s.shelf != null && s.shelf.id in state.loadingShelves) {

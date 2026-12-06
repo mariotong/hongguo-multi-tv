@@ -154,6 +154,7 @@ class CoreClient(
 
     suspend fun modes(): List<ModeInfo> {
         val primary = get<ModesResponse>(v1("modes")).modes
+        if (DIRECT_LOCAL_MODES.isEmpty()) return primary
         val l = local ?: return primary
         val localModes = runCatching { l.modes() }.getOrDefault(emptyList())
         val byId = LinkedHashMap<Mode, ModeInfo>()
@@ -210,7 +211,7 @@ class CoreClient(
                     .addQueryParameter("cursor", cursor),
             )
         }
-        val l = local ?: return get(
+        val l = local?.takeIf { DIRECT_LOCAL_MODES.isNotEmpty() } ?: return get(
             v1("search").addQueryParameter("q", query)
                 .addQueryParameter("mode", "all")
                 .addQueryParameter("cursor", cursor),
@@ -307,6 +308,7 @@ class CoreClient(
 
     suspend fun authStatus(): AuthStatus {
         val primary = get<AuthStatus>(v1("auth", "status"))
+        if (DIRECT_LOCAL_MODES.isEmpty()) return primary
         val l = local ?: return primary
         val localAuth = runCatching { l.authStatus() }.getOrDefault(AuthStatus())
         val merged = LinkedHashMap<String, AuthModeStatus>()
@@ -357,7 +359,9 @@ class CoreClient(
     }
 
     suspend fun reportProxy(proxyUrl: String) {
-        post<ProxyUpdate, Unit>(v1("native", "proxy"), ProxyUpdate(proxyUrl))
+        if (isLoopback) {
+            post<ProxyUpdate, Unit>(v1("native", "proxy"), ProxyUpdate(proxyUrl))
+        }
         local?.let { runCatching { it.reportProxy(proxyUrl) } }
     }
 

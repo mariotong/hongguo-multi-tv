@@ -57,6 +57,7 @@ import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.remote.Effect
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
+import dev.margbug.mydouyin.tv.remote.LongPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.ModalKind
 import dev.margbug.mydouyin.tv.remote.OpenAction
@@ -77,6 +78,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.concurrent.thread
+import kotlin.math.abs
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
@@ -464,12 +466,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     imageLoader = CoverImages.loader(app, c)
                     remoteWebUrl = r.endpoint.remoteWebUrl
                     bridge?.stop()
-                    bridge = NativeReverseBridge(app, c, viewModelScope).also { it.start() }
+                    bridge = if (!r.endpoint.remoteOpenApi) {
+                        NativeReverseBridge(app, c, viewModelScope).also { it.start() }
+                    } else {
+                        null
+                    }
                     localBridge?.stop()
                     localBridge = localClient?.let { NativeReverseBridge(app, it, viewModelScope).also { b -> b.start() } }
                     core = CoreUi.Ready
                     eventsJob?.cancel()
-                    eventsJob = launch { c.events(onConnected = { viewModelScope.launch { refreshCompanion() } }).collect(::onEvent) }
+                    eventsJob = launch {
+                        c.events(onConnected = {
+                            if (!r.endpoint.remoteOpenApi) viewModelScope.launch { refreshCompanion() }
+                        }).collect(::onEvent)
+                    }
                     localEventsJob?.cancel()
                     localEventsJob = localClient?.let { lc -> launch { lc.events().collect(::onEvent) } }
                     // Mode labels are not needed to pick the default mode: fetch them alongside settings
@@ -483,8 +493,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     localClient?.let { lc -> launch { runCatching { lc.saveSettings(settings) } } }
                     if (settings.defaultMode != kept?.defaultMode) selectMode(settings.defaultMode)
                     refreshHistory()
-                    launch { refreshCompanion() }
-                    launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+                    if (!r.endpoint.remoteOpenApi && remoteWebUrl.isEmpty()) {
+                        launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+                    }
                 }
             }
         }
@@ -505,6 +516,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Bumped by every key while a player is up, so its chrome can show and auto-hide. */
     var playerKeyTick by mutableIntStateOf(0)
         private set
+
+    /** Accumulated ←/→ tap seek (seconds) waiting for a brief pause or OK before seeking ExoPlayer once. */
+    var pendingTapSeekSec by mutableIntStateOf(0)
+        private set
+    private var seekCommitJob: Job? = null
+
+    private fun queueSeek(seconds: Int) {
+        if (seconds == 0) return
+        pendingTapSeekSec += seconds
+        seekCommitJob?.cancel()
+        val delayMs = if (abs(seconds) > RemoteMachine.SEEK_STEP_SEC && abs(pendingTapSeekSec) == abs(seconds)) 160L else 420L
+        seekCommitJob = viewModelScope.launch {
+            delay(delayMs)
+            flushPendingSeek()
+        }
+    }
+
+    private fun flushPendingSeek() {
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        val delta = pendingTapSeekSec
+        pendingTapSeekSec = 0
+        if (delta != 0) playback.seekBy(delta)
+    }
+
+    private fun clearPendingSeek() {
+        seekCommitJob?.cancel()
+        seekCommitJob = null
+        pendingTapSeekSec = 0
+    }
 
     /** Feeds one key into the state machine; false hands it to Compose focus. */
     fun onKey(input: KeyInput): Boolean {
@@ -535,7 +576,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return true
         }
         if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN && remote == RemoteState.BrowseContent && backInsidePage()) return true
-        if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) playerKeyTick++
+        if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) {
+            playerKeyTick++
+            val inPlayingPhase = (remote as? RemoteState.LongPlayer)?.phase == LongPhase.Playing ||
+                (remote as? RemoteState.ShortFeed)?.phase == ShortPhase.FEED_PLAYING
+            if (pendingTapSeekSec != 0 && inPlayingPhase && input.phase == KeyPhase.DOWN) {
+                when (input.key) {
+                    RemoteKey.OK -> { flushPendingSeek(); return true }
+                    RemoteKey.BACK -> { clearPendingSeek(); return true }
+                    else -> Unit
+                }
+            }
+        }
         return apply(RemoteMachine.onKey(remote, input))
     }
 
@@ -579,6 +631,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (sideDrawerTab == SideDrawerTab.COMMENTS) loadComments()
             }
         }
+        if (t.effects.isEmpty()) {
+            val cancelledLong = prev is RemoteState.LongPlayer && prev.phase is LongPhase.SeekPreview &&
+                (t.state as? RemoteState.LongPlayer)?.phase == LongPhase.Playing
+            val cancelledShort = prev is RemoteState.ShortFeed && prev.phase == ShortPhase.SEEK_PREVIEW &&
+                (t.state as? RemoteState.ShortFeed)?.phase == ShortPhase.FEED_PLAYING
+            if (cancelledLong || cancelledShort) clearPendingSeek()
+        }
         t.effects.forEach(::run)
         return t.consumed
     }
@@ -596,6 +655,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 lastBackAt = now
             }
             Effect.ClosePlayer -> {
+                clearPendingSeek()
                 resolveJob?.cancel()
                 playback.close()
                 // Back on the card the short feed was stepped to.
@@ -606,12 +666,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 prefetched.clear()
                 prefetchInFlight.clear()
             }
-            Effect.TogglePlayPause -> if (playback.error != null) retryPlayback() else playback.togglePlayPause()
-            is Effect.SetPlaying -> playback.playWhenReady(effect.playing)
-            is Effect.SeekBy -> playback.seekBy(effect.seconds)
-            is Effect.FeedStep -> shortStep(effect.delta)
-            is Effect.EpisodeStep -> episodeStep(effect.delta)
-            is Effect.ChannelStep -> liveStep(effect.delta)
+            Effect.TogglePlayPause -> {
+                flushPendingSeek()
+                if (playback.error != null) retryPlayback() else playback.togglePlayPause()
+            }
+            is Effect.SetPlaying -> {
+                flushPendingSeek()
+                playback.playWhenReady(effect.playing)
+            }
+            is Effect.SeekBy -> queueSeek(effect.seconds)
+            is Effect.FeedStep -> { clearPendingSeek(); shortStep(effect.delta) }
+            is Effect.EpisodeStep -> { clearPendingSeek(); episodeStep(effect.delta) }
+            is Effect.ChannelStep -> { clearPendingSeek(); liveStep(effect.delta) }
         }
     }
 
@@ -1842,6 +1908,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- companion
 
     private suspend fun refreshCompanion() {
+        if (isRemoteOpenApi) return
         val c = client ?: return
         runCatching { c.companionStatus() }.onSuccess { companion = it }
     }

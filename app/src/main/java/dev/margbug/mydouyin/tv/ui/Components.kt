@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -196,6 +197,7 @@ fun MediaCardView(
     onFocused: (() -> Unit)? = null,
     restoreFocus: Boolean = false,
     onRestored: () -> Unit = {},
+    blockRightFocus: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     val requester = remember { FocusRequester() }
@@ -215,7 +217,9 @@ fun MediaCardView(
         TvSurface(
             onClick = onClick,
             onLongClick = onLongClick,
-            modifier = Modifier.fillMaxWidth().aspectRatio(aspect.ratio).focusRequester(requester),
+            modifier = Modifier.fillMaxWidth().aspectRatio(aspect.ratio)
+                .let { if (blockRightFocus) it.focusProperties { right = FocusRequester.Cancel } else it }
+                .focusRequester(requester),
             onFocus = {
                 focused = it
                 if (it) onFocused?.invoke()

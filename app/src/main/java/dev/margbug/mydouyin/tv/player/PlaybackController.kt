@@ -122,6 +122,9 @@ class PlaybackController(
     private val loadedSegments = HashSet<Int>()
     private var endedFired = false
     private var nearEndFiredFor = ""
+    private var lastReportKey = ""
+    private var lastReportPosSec = -1
+    private var lastReportAtMs = 0L
 
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(playing: Boolean) {
@@ -224,6 +227,7 @@ class PlaybackController(
         if (aspectMeasuredFor != "${session.source.id}:${session.id}") videoAspect = session.aspectRatio.takeIf { it > 0f } ?: (16f / 9f)
         resumeAtMs = startSecOf(session, startAtSec) * 1000L
         resumePlaying = true
+        releasePreloadedItem(session.streamUrl)
         val p = player ?: build()
         prepare(p, session)
         loadOverlays(session)
@@ -244,12 +248,13 @@ class PlaybackController(
      */
     fun preload(next: PlaySession) {
         if (next.isLive || next.streamKind != StreamType.PROGRESSIVE || next.streamUrl.isBlank() || next.headers.isNotEmpty()) return
-        if (preloads.any { it.first.mediaId == next.streamUrl }) return
+        if (session?.streamUrl == next.streamUrl || preloads.any { it.first.mediaId == next.streamUrl }) return
         val core = client() ?: return
         val startMs = startSecOf(next, null) * 1000L
         preloadJobs.removeAll { !it.isActive }
         preloadJobs += scope.launch {
             snapshotFlow { isPlaying }.first { it }
+            if (session?.streamUrl == next.streamUrl || preloads.any { it.first.mediaId == next.streamUrl }) return@launch
             val pm = preloader ?: DefaultPreloadManager.Builder(context) { rank ->
                 preloadStarts[rank]?.let { DefaultPreloadManager.PreloadStatus.specifiedRangeCached(it, PRELOAD_MS) }
                     ?: DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
@@ -269,6 +274,31 @@ class PlaybackController(
             preloads.addLast(item to rank)
             pm.add(item, rank)
             pm.invalidate()
+        }
+    }
+
+    /** Detaches [streamUrl] from [DefaultPreloadManager] before ExoPlayer opens the same cache key. */
+    private fun releasePreloadedItem(streamUrl: String) {
+        if (streamUrl.isBlank()) return
+        val iter = preloads.iterator()
+        while (iter.hasNext()) {
+            val (item, rank) = iter.next()
+            if (item.mediaId == streamUrl) {
+                iter.remove()
+                preloadStarts.remove(rank)
+                runCatching { preloader?.remove(item) }
+            }
+        }
+    }
+
+    private fun releasePlayer(p: ExoPlayer?) {
+        p ?: return
+        runCatching {
+            p.removeListener(listener)
+            p.playWhenReady = false
+            p.clearVideoSurface()
+            p.stop()
+            p.release()
         }
     }
 
@@ -296,8 +326,9 @@ class PlaybackController(
         sleepLabel = sleepTimer.label()
         progressJob?.cancel()
         closeLive()
-        player?.release()
+        val old = player
         player = null
+        releasePlayer(old)
         session = null
         request = null
         origin = null
@@ -316,8 +347,8 @@ class PlaybackController(
         cancelRecovery()
         progressJob?.cancel()
         closeLive()
-        p.release()
         player = null
+        releasePlayer(p)
     }
 
     /** Activity onStart: rebuild the player if a session was open. */
@@ -403,6 +434,7 @@ class PlaybackController(
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
+            .setReleaseTimeoutMs(4_000)
             .build()
             .also {
                 it.addListener(listener)
@@ -468,8 +500,14 @@ class PlaybackController(
     /** VOD danmaku come in 6-minute segments (`seg` = position / 360 s). */
     private fun loadSegmentFor(positionMs: Long) {
         val s = session ?: return
-        val seg = (positionMs / SEGMENT_MS).toInt()
-        for (i in seg..seg + 1) {
+        val seg = (positionMs / SEGMENT_MS).toInt().coerceAtLeast(0)
+        val durMs = durationMs()
+        val maxSeg = if (durMs > 0L && (seg + 1) * SEGMENT_MS < durMs && positionMs >= (seg + 1) * SEGMENT_MS - 60_000L) {
+            seg + 1
+        } else {
+            seg
+        }
+        for (i in seg..maxSeg) {
             if (!loadedSegments.add(i)) continue
             scope.launch {
                 val items = runCatching { client()?.danmaku(s.danmaku.endpoint, i) }.getOrNull() ?: run {
@@ -521,7 +559,9 @@ class PlaybackController(
                         continue
                     }
                 }
-                if (s.danmaku.mode == DanmakuMode.VOD && s.danmaku.supported) loadSegmentFor(p.currentPosition)
+                if (s.danmaku.mode == DanmakuMode.VOD && s.danmaku.supported && settings().danmakuEnabled) {
+                    loadSegmentFor(p.currentPosition)
+                }
                 val dur = durationMs()
                 if (!s.isLive && p.isPlaying && nearEndFiredFor != s.sessionId &&
                     PrefetchPolicy.shouldPrefetch(p.currentPosition, dur, speed)
@@ -533,8 +573,8 @@ class PlaybackController(
                 if (!s.isLive && settings().skipIntroOutro && s.skipOutroSec > 0 && dur > 0 &&
                     p.currentPosition >= dur - s.skipOutroSec * 1000L
                 ) fireEnded()
-                // Report progress every 5 s (ported from Hongguo TV) so resume is always accurate.
-                if (++ticks % 5 == 0 && p.isPlaying) reportProgress()
+                // Report progress periodically while playing (plus immediate report on pause/switch/end).
+                if (++ticks % 15 == 0 && p.isPlaying) reportProgress()
             }
         }
     }
@@ -558,8 +598,17 @@ class PlaybackController(
         val r = request ?: return
         if (s.isLive) return
         val c = client() ?: return
-        val pos = (positionMs() / 1000).toInt()
-        val dur = (durationMs() / 1000).toInt()
+        val pos = (positionMs() / 1000).toInt().coerceAtLeast(0)
+        val dur = (durationMs() / 1000).toInt().coerceAtLeast(0)
+        val epIdx = r.episodeIndex.takeIf { s.episodes.isEmpty() } ?: s.currentEpisodeIndex
+        val reportKey = "${s.sessionId}:$epIdx"
+        val now = SystemClock.elapsedRealtime()
+        if (!finished && reportKey == lastReportKey && (pos == lastReportPosSec || now - lastReportAtMs < 3_000L)) {
+            return
+        }
+        lastReportKey = reportKey
+        lastReportPosSec = pos
+        lastReportAtMs = now
         val base = origin ?: MediaCard(source = s.source, id = s.id)
         val card = base.copy(
             title = s.title.ifEmpty { base.title },

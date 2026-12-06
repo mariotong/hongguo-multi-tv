@@ -49,6 +49,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -126,6 +127,7 @@ internal fun formatCount(n: Long): String = when {
 @Composable
 fun PlayerSurface(pb: PlaybackController, modifier: Modifier = Modifier) {
     val player = pb.player
+    val currentPlayer by rememberUpdatedState(player)
     val own = remember { arrayOfNulls<SurfaceView>(1) }
     AndroidView(
         factory = {
@@ -135,13 +137,11 @@ fun PlayerSurface(pb: PlaybackController, modifier: Modifier = Modifier) {
         modifier = modifier,
         update = { view -> player?.setVideoSurfaceView(view) },
     )
-    // Clear only this view: when the layout swaps surfaces (a stream that turns out landscape
-    // in the vertical stage), the new one is set before this one leaves, and clearVideoSurface()
-    // would take the player off it too, leaving sound over a black screen.
-    DisposableEffect(player) {
+    // Clear only this view when PlayerSurface actually leaves composition (not when player transitions null -> ExoPlayer).
+    DisposableEffect(Unit) {
         onDispose {
             ClientLog.log("player", "surface dispose")
-            own[0]?.let { v -> runCatching { player?.clearVideoSurfaceView(v) } }
+            own[0]?.let { v -> runCatching { currentPlayer?.clearVideoSurfaceView(v) } }
         }
     }
 }
@@ -264,7 +264,7 @@ fun LongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
             pb.error?.let {
                 PlaybackErrorOverlay(vm, it, showDrawerHint = true, modifier = Modifier.align(Alignment.Center))
             }
-            val chrome = rememberChromeVisible(vm, pinned = phase != LongPhase.Playing || !pb.isPlaying)
+            val chrome = rememberChromeVisible(vm, pinned = phase != LongPhase.Playing || !pb.isPlaying || vm.pendingTapSeekSec != 0)
             AnimatedVisibility(chrome && phase !is LongPhase.ChannelList && phase != LongPhase.BottomDrawer, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
                 PlayerChrome(vm, session, state)
             }
@@ -364,7 +364,8 @@ private fun TouchLongControls(vm: AppViewModel, s: PlaySession, modifier: Modifi
 @Composable
 private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.LongPlayer) {
     val pb = vm.playback
-    val preview = (state.phase as? LongPhase.SeekPreview)?.offsetSec
+    val preview = (((state.phase as? LongPhase.SeekPreview)?.offsetSec ?: 0) + vm.pendingTapSeekSec)
+        .takeIf { it != 0 || state.phase is LongPhase.SeekPreview }
     Box(Modifier.fillMaxSize()) {
         Column(
             Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
@@ -735,7 +736,8 @@ fun ShortFeedScreen(vm: AppViewModel, state: RemoteState.ShortFeed) {
             val stageH = stageW / aspect
             val drawer = state.phase == ShortPhase.SIDE_DRAWER && session != null
             // The info panel shows on a key, an episode change or a pause, and leaves after 4s of play.
-            val seekSec = state.seekSec.takeIf { state.phase == ShortPhase.SEEK_PREVIEW }
+            val seekSec = ((state.seekSec.takeIf { state.phase == ShortPhase.SEEK_PREVIEW } ?: 0) + vm.pendingTapSeekSec)
+                .takeIf { it != 0 || state.phase == ShortPhase.SEEK_PREVIEW }
             val chrome = rememberChromeVisible(vm, pinned = drawer || !pb.isPlaying || seekSec != null)
             val panelShown = drawer || (chrome && !cleanScreen)
             val showProgressBar = chrome && !cleanScreen && !drawer && session != null && !session.isLive
