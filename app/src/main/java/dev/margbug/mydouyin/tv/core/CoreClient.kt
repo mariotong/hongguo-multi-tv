@@ -496,10 +496,10 @@ class CoreClient(
         val DIRECT_LOCAL_MODES: Set<Mode> = emptySet()
 
         /**
-         * Modes whose feeds and account come from the remote server but which play on the embedded
-         * core: YouTube answers a server's datacenter address with a bot check, a TV's home one it plays.
+         * Modes played on the embedded local core when connected to a remote OpenAPI server.
+         * Empty by default so 100% of browser signing and media proxying run on the server.
          */
-        val LOCAL_PLAY_MODES: Set<Mode> = setOf(Mode.YOUTUBE)
+        val LOCAL_PLAY_MODES: Set<Mode> = emptySet()
         private val PLAYED_LOCALLY = DIRECT_LOCAL_MODES + LOCAL_PLAY_MODES
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val EMPTY = ByteArray(0).toRequestBody(null)

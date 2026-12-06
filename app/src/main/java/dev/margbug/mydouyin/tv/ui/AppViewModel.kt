@@ -1802,7 +1802,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun startLogin(m: Mode = mode, preferWeb: Boolean = false) {
         val c = client ?: return
         if (webLogin?.importing == true) return
-        val site = if (preferWeb) WebLoginSite.forMode(m) else null
+        if (isRemoteOpenApi && (m == Mode.DOUYIN || m == Mode.TIKTOK)) {
+            closeWebLogin()
+            closeLogin()
+            openPhoneRemote()
+            showToast("手机扫码打开助手页，导入 ${m.fallbackLabel} Cookie 后全设备共享")
+            return
+        }
+        val site = if (preferWeb && !isRemoteOpenApi) WebLoginSite.forMode(m) else null
         if (site != null) {
             closeLogin()
             webLogin = WebLoginUi(site)

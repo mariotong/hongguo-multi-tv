@@ -571,9 +571,14 @@ fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail,
         return
     }
     val isTv = LocalIsTv.current
-    val webLogin = !isTv && WebLoginSite.forMode(vm.mode) != null
+    val cookieImport = vm.isRemoteOpenApi && (vm.mode == Mode.DOUYIN || vm.mode == Mode.TIKTOK)
+    val webLogin = !isTv && !vm.isRemoteOpenApi && WebLoginSite.forMode(vm.mode) != null
     val (label, action) = when (error.action) {
-        dev.margbug.mydouyin.tv.core.ErrorAction.LOGIN -> (if (webLogin) "网页登录" else "扫码登录") to { vm.startLogin(vm.mode, preferWeb = !isTv) }
+        dev.margbug.mydouyin.tv.core.ErrorAction.LOGIN -> (when {
+            cookieImport -> "扫码导入 Cookie"
+            webLogin -> "网页登录"
+            else -> "扫码登录"
+        }) to { vm.startLogin(vm.mode, preferWeb = !isTv && !vm.isRemoteOpenApi) }
         dev.margbug.mydouyin.tv.core.ErrorAction.PROXY -> "用手机填写代理" to { vm.openPhoneRemote() }
         dev.margbug.mydouyin.tv.core.ErrorAction.COMPANION -> "连接桌面伴侣" to { vm.showPage(Page.COMPANION) }
         else -> "重试" to retry

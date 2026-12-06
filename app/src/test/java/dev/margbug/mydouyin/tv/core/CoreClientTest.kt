@@ -145,17 +145,17 @@ class CoreClientTest {
     }
 
     @Test
-    fun youTubePlaysOnTheLocalCoreAndBrowsesTheServer() = runBlocking {
+    fun youTubePlaysAndBrowsesOnTheRemoteServer() = runBlocking {
         MockWebServer().use { localServer ->
             val local = CoreClient(CoreEndpoint(apiBaseUrl = localServer.url("/").toString().trimEnd('/'), token = "l0cal"))
             val remote = CoreClient(CoreEndpoint(apiBaseUrl = server.url("/").toString().trimEnd('/'), token = "t0k3n", remoteOpenApi = true), local = local)
             server.enqueue(json("""{"items":[{"source":"youtube","id":"v1","title":"For You"}]}"""))
-            localServer.enqueue(json("""{"sessionId":"s1","source":"youtube","id":"v1","title":"For You","streamUrl":"/api/v1/media/s1"}"""))
+            server.enqueue(json("""{"sessionId":"s1","source":"youtube","id":"v1","title":"For You","streamUrl":"/api/v1/media/s1"}"""))
             assertEquals("For You", remote.feed(Mode.YOUTUBE, "home").items.single().title)
             assertEquals("s1", remote.play(PlayRequest(source = Mode.YOUTUBE, id = "v1")).sessionId)
             assertEquals("/api/v1/modes/youtube/feed", server.takeRequest().requestUrl!!.encodedPath)
-            assertEquals("/api/v1/play", localServer.takeRequest().requestUrl!!.encodedPath)
-            assertEquals(1, server.requestCount)
+            assertEquals("/api/v1/play", server.takeRequest().requestUrl!!.encodedPath)
+            assertEquals(0, localServer.requestCount)
         }
     }
 

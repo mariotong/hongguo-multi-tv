@@ -341,12 +341,13 @@ fun SettingsPane(vm: AppViewModel) {
                     val prefix = if (vm.isDirectLocalMode(m)) "本机直连 · " else ""
                     val action = prefix + when {
                         signedIn -> "已登录 ${st?.account.orEmpty()} · ${if (isTv) "OK 退出" else "退出"}"
+                        vm.isRemoteOpenApi && (m == Mode.DOUYIN || m == Mode.TIKTOK) -> "未登录 · 扫码导入 Cookie"
                         isTv -> "未登录 · OK 扫码"
-                        WebLoginSite.forMode(m) != null -> "未登录 · 网页登录"
+                        !vm.isRemoteOpenApi && WebLoginSite.forMode(m) != null -> "未登录 · 网页登录"
                         else -> "未登录 · 扫码登录"
                     }
                     SettingRow(info.label, action) {
-                        if (signedIn) vm.requestLogout(m) else vm.startLogin(m, preferWeb = !isTv)
+                        if (signedIn) vm.requestLogout(m) else vm.startLogin(m, preferWeb = !isTv && !vm.isRemoteOpenApi)
                     }
                 }
             }
