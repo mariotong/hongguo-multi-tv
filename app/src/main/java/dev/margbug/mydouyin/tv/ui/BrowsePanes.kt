@@ -13,13 +13,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -33,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -40,6 +44,7 @@ import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Aspect
 import dev.margbug.mydouyin.tv.core.ChannelKind
 import dev.margbug.mydouyin.tv.core.ChannelTab
+import dev.margbug.mydouyin.tv.core.DramaTopic
 import dev.margbug.mydouyin.tv.core.FeedPage
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
@@ -57,14 +62,38 @@ fun ChannelPane(vm: AppViewModel, tab: ChannelTab) {
         tab.kind == ChannelKind.SOURCES -> SourcesPane(vm)
         tab.kind == ChannelKind.DISK -> DiskPane(vm)
         tab.kind == ChannelKind.LIVE && vm.mode == Mode.TVBOX -> LivePane(vm)
-        else -> FeedPane(vm, tab)
+        else -> FeedContent(vm, vm.feedKey(vm.mode, tab.id), tab, vm.feeds[vm.feedKey(vm.mode, tab.id)])
     }
 }
 
 @Composable
-private fun FeedPane(vm: AppViewModel, tab: ChannelTab) {
-    val key = vm.feedKey(vm.mode, tab.id)
-    val state = vm.feeds[key] ?: return StatusMessage("加载中…")
+private fun TopicGrid(topics: List<DramaTopic>, onSelect: (String) -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        if (topics.isEmpty()) {
+            StatusMessage("当前平台暂无分类")
+            return@Column
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(145.dp), modifier = Modifier.fillMaxSize().focusRestorer(),
+            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            items(topics, key = { it.id }) { topic ->
+                TvSurface(onClick = { onSelect(topic.id) }, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                    Column(Modifier.fillMaxSize().padding(horizontal = 10.dp), verticalArrangement = Arrangement.Center) {
+                        Text(topic.title, maxLines = 2, style = MaterialTheme.typography.titleSmall)
+                        if (topic.count > 0) Text("${topic.count} 部", color = TvColors.textDim,
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeedContent(vm: AppViewModel, key: String, tab: ChannelTab, state: FeedState?) {
+    if (state == null) return StatusMessage("加载中…")
     when (val load = state.load) {
         Load.Loading -> StatusMessage("加载中…")
         is Load.Failed -> ErrorPane(vm, load.error) { vm.reloadFeed() }
@@ -125,11 +154,22 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
     val cards = remember(page) { page.gridCards() }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+            if (page.sourceLabel.isNotBlank()) {
+                Text(page.sourceLabel, style = MaterialTheme.typography.labelMedium, color = TvColors.textDim, modifier = Modifier.weight(1f).align(Alignment.CenterVertically))
+            }
             if (mode == Mode.HONGGUO) {
                 PillButton("列表", { vm.showHongguoAsFeed(false) }, selected = !vm.hongguoFeed)
                 PillButton("Feed", { vm.showHongguoAsFeed(true) }, selected = vm.hongguoFeed)
             }
+            if (mode == Mode.PINEDRAMA) {
+                PillButton("🔍 搜索", { vm.showPage(Page.SEARCH) })
+                PillButton(vm.dramaTranslateMode.label, { vm.toggleDramaTranslate() }, selected = vm.dramaTranslateMode != dev.margbug.mydouyin.tv.core.DramaTranslateMode.OFF)
+            }
             PillButton("刷新", { vm.refreshFeed() })
+        }
+        if (page.stale) {
+            Text("片源暂时无法刷新，正在显示上次保存的片单", color = TvColors.textDim,
+                style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
         }
         if (page.filters.isNotEmpty()) {
             Column(Modifier.padding(bottom = 8.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -145,6 +185,20 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
                     }
                 }
             }
+        }
+        if (page.sourceError.isNotBlank()) {
+            StatusMessage(page.sourceError)
+            return@Column
+        }
+        if (mode == Mode.PINEDRAMA && tab.id == "categories") {
+            if (state.filter["category"].isNullOrBlank()) {
+                TopicGrid(page.dramaTopics) { vm.setFilter("category", it) }
+                return@Column
+            }
+            PillButton("返回分类", { vm.setFilter("category", "") }, modifier = Modifier.padding(bottom = 8.dp))
+        }
+        if (state.refreshError.isNotEmpty()) {
+            Text("${state.refreshError} · 显示上次片单", color = TvColors.textDim, modifier = Modifier.padding(bottom = 8.dp))
         }
         if (cards.isEmpty()) {
             val authTabs = setOf("subs", "follow", "following", "dynamic", "favorites", "likes", "history")

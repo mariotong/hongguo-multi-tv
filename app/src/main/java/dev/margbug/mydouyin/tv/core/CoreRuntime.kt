@@ -10,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
 
 /** Interface interaction mode: auto-detect, force TV D-pad mode, or force touch mode. */
 enum class UiModePref(val key: String) {
@@ -19,6 +21,22 @@ enum class UiModePref(val key: String) {
 
     companion object {
         fun fromKey(k: String?): UiModePref = entries.firstOrNull { it.key == k } ?: AUTO
+    }
+}
+
+enum class DramaTranslateMode(val key: String, val label: String) {
+    BILINGUAL("bilingual", "译 双语"),
+    ZH("zh", "译 中文"),
+    OFF("off", "译 原文");
+
+    fun next(): DramaTranslateMode = when (this) {
+        BILINGUAL -> ZH
+        ZH -> OFF
+        OFF -> BILINGUAL
+    }
+
+    companion object {
+        fun fromKey(k: String?): DramaTranslateMode = entries.firstOrNull { it.key == k } ?: BILINGUAL
     }
 }
 
@@ -36,6 +54,7 @@ object OpenApiPrefs {
     private const val KEY_HONGGUO_BASE = "hongguo_api_base"
     private const val KEY_UI_MODE = "ui_mode"
     private const val KEY_HONGGUO_FEED = "hongguo_feed"
+    private const val KEY_DRAMA_TRANSLATE = "drama_translate"
 
     fun load(context: Context): OpenApiConfig {
         val p = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
@@ -47,11 +66,11 @@ object OpenApiPrefs {
         return OpenApiConfig(multiUrl, apiKey, hgBase)
     }
 
-    fun save(context: Context, multiTvUrl: String, apiKey: String, hongguoApiBase: String) {
+    fun save(context: Context, config: OpenApiConfig) {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MULTI_URL, multiTvUrl.trim().trimEnd('/'))
-            .putString(KEY_API_KEY, apiKey.trim())
-            .putString(KEY_HONGGUO_BASE, hongguoApiBase.trim().trimEnd('/'))
+            .putString(KEY_MULTI_URL, config.multiTvUrl.trim().trimEnd('/'))
+            .putString(KEY_API_KEY, config.apiKey.trim())
+            .putString(KEY_HONGGUO_BASE, config.hongguoApiBase.trim().trimEnd('/'))
             .apply()
     }
 
@@ -65,6 +84,22 @@ object OpenApiPrefs {
 
     fun saveHongguoFeed(context: Context, on: Boolean) {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putBoolean(KEY_HONGGUO_FEED, on).apply()
+    }
+
+    private const val KEY_DRAMA_TRANSLATE_MODE = "drama_translate_mode"
+
+    fun loadDramaTranslateMode(context: Context): DramaTranslateMode {
+        val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val stored = prefs.getString(KEY_DRAMA_TRANSLATE_MODE, null)
+        if (stored != null) return DramaTranslateMode.fromKey(stored)
+        return if (prefs.getBoolean(KEY_DRAMA_TRANSLATE, true)) DramaTranslateMode.BILINGUAL else DramaTranslateMode.OFF
+    }
+
+    fun saveDramaTranslateMode(context: Context, mode: DramaTranslateMode) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DRAMA_TRANSLATE_MODE, mode.key)
+            .putBoolean(KEY_DRAMA_TRANSLATE, mode != DramaTranslateMode.OFF)
+            .apply()
     }
 
     fun saveUiMode(context: Context, mode: UiModePref) {
@@ -133,6 +168,15 @@ sealed interface CoreStart {
 object CoreRuntime {
     suspend fun start(context: Context, systemProxy: String): CoreStart = withContext(Dispatchers.IO) {
         val cfg = OpenApiPrefs.load(context)
+        if (BuildConfig.API_SHORT_ONLY) {
+            val base = cfg.hongguoApiBase.toHttpUrlOrNull()
+            if (base == null || !base.isHttps || base.username.isNotEmpty() || base.password.isNotEmpty() ||
+                base.query != null || base.fragment != null || base.encodedPath != "/"
+            ) return@withContext CoreStart.Failed("请配置 HTTPS 红果 OpenAPI 根地址")
+            if (cfg.apiKey.isEmpty()) return@withContext CoreStart.Failed("此电视需要分配红果访问 Key")
+            val endpoint = CoreEndpoint(apiBaseUrl = base.toString().trimEnd('/'), token = cfg.apiKey, remoteOpenApi = true)
+            return@withContext CoreStart.Ready(endpoint)
+        }
         if (cfg.multiTvUrl.isNotEmpty()) {
             if (cfg.apiKey.isEmpty()) {
                 return@withContext CoreStart.Failed("已配置远程 OpenAPI 地址，但尚未填写 Bearer API Key")

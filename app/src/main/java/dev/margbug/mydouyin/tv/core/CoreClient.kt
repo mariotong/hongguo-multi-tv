@@ -53,6 +53,9 @@ class CoreClient(
     private val clientAuthHeader: () -> String = { "" },
     private val onCredentialSaved: (Mode, String) -> Unit = { _, _ -> },
     private val onCredentialCleared: (Mode) -> Unit = {},
+    private val pineBaseUrl: String = "",
+    pineHistory: android.content.SharedPreferences? = null,
+    private val dramaTranslateMode: () -> DramaTranslateMode = { DramaTranslateMode.BILINGUAL },
 ) {
     private val api: HttpUrl = endpoint.apiBaseUrl.trimEnd('/').toHttpUrl()
     private val isLoopback: Boolean = api.host == "127.0.0.1" || api.host == "localhost" || api.host == "::1"
@@ -66,8 +69,14 @@ class CoreClient(
     private fun isSelfUrl(url: HttpUrl): Boolean =
         url.scheme == api.scheme && url.host == api.host && url.port == api.port
 
+    private fun isShortDramaUrl(url: HttpUrl): Boolean =
+        runCatching { shortDramaBase }.getOrNull()?.let { base ->
+            url.scheme == base.scheme && url.host == base.host && url.port == base.port
+        } == true
+
     private fun tokenFor(url: HttpUrl): String = when {
         isSelfUrl(url) -> endpoint.token
+        isShortDramaUrl(url) -> endpoint.token
         local != null && local.isSelfUrl(url) -> local.endpoint.token
         else -> ""
     }
@@ -132,10 +141,73 @@ class CoreClient(
         this.http.newBuilder().followRedirects(false).build()
     }
 
-    fun isCoreUrl(url: HttpUrl): Boolean = isSelfUrl(url) || (local?.isSelfUrl(url) == true)
+    private val shortDramaBase by lazy {
+        val base = (if (pineBaseUrl.isBlank()) api.newBuilder().encodedPath("/").build() else pineBaseUrl.toHttpUrl())
+        require(base.isHttps && base.username.isEmpty() && base.password.isEmpty() && base.query == null) {
+            "请配置 HTTPS 红果 OpenAPI 地址"
+        }
+        base
+    }
+
+    private val shortDramaTransport by lazy {
+        CoreClient(endpoint.copy(apiBaseUrl = shortDramaBase.toString())).http.newBuilder()
+            .followRedirects(false).build()
+    }
+
+    private val pine by lazy {
+        PineDramaApi({ segments, params ->
+            val url = shortDramaBase.newBuilder().addPathSegments("v1/short-drama").apply {
+                segments.forEach { addPathSegment(it) }
+                params.forEach { (key, value) -> addQueryParameter(key, value) }
+            }.build()
+            withContext(Dispatchers.IO) {
+                val request = Request.Builder().url(url).header("Accept", "application/json")
+                shortDramaTransport.newCall(request.build()).await().use { response ->
+                    if (response.header("cf-mitigated").equals("challenge", ignoreCase = true)) {
+                        throw CoreException(response.code, ErrorDetail("cloudflare_challenge", "红果 OpenAPI 遇到 Cloudflare 验证，请稍后重试"))
+                    }
+                    if (!response.isSuccessful) {
+                        val error = runCatching {
+                            val body = response.body?.source()
+                            if (body == null || body.request(8193)) null else org.json.JSONObject(body.readUtf8())
+                        }.getOrNull()
+                        val message = when (response.code) {
+                            403 -> when (error?.optString("error")) {
+                                "episode_not_available" -> "此集需要片源授权"
+                                "apishort_key_required" -> "服务端未配置海外短剧片源 Key"
+                                "apishort_key_rejected" -> "服务端海外短剧片源 Key 无效"
+                                else -> "红果 OpenAPI Key 无效或没有此接口的权限"
+                            }
+                            401 -> "红果 OpenAPI Key 无效或没有此接口的权限"
+                            404 -> "片源暂无该内容"
+                            429 -> if ((error?.optInt("dailyLimit") ?: 0) > 0)
+                                "海外短剧片源今日额度已用完，请稍后再试" else "片源请求过多，请稍后再试"
+                            else -> "片源暂不可用（HTTP ${response.code}）"
+                        }
+                        throw CoreException(response.code, ErrorDetail("short_drama_upstream", message, ErrorAction.RETRY))
+                    }
+                    val body = response.body ?: throw IOException("海外短剧响应为空")
+                    val source = body.source()
+                    if (source.request(2_000_001)) throw IOException("海外短剧响应过大")
+                    org.json.JSONObject(source.readUtf8())
+                }
+            }
+        }, pineHistory, dramaTranslateMode, ::translateShortDramaTexts, ::translateShortDramaBilingual)
+    }
+
+    fun isCoreUrl(url: HttpUrl): Boolean = isSelfUrl(url) || isShortDramaUrl(url) || (local?.isSelfUrl(url) == true)
 
     /** URL of the core's image proxy for a remote cover (handles Referer, overseas proxy and HEIC). */
     fun imageUrl(url: String, source: Mode): String {
+        if (source == Mode.PINEDRAMA) {
+            val parsed = url.toHttpUrlOrNullSafe() ?: return url
+            if (parsed.encodedPath.endsWith("/v1/short-drama/image")) return url
+            if (!parsed.isHttps) return url
+            return shortDramaBase.newBuilder()
+                .addPathSegments("v1/short-drama/image")
+                .addQueryParameter("url", url)
+                .build().toString()
+        }
         val parsed = url.toHttpUrlOrNullSafe()
         // Proxied by a core of an earlier run (a response kept on disk), whose port and token are gone.
         if (parsed != null && !isCoreUrl(parsed) && parsed.encodedPath.endsWith("/api/v1/image")) {
@@ -164,10 +236,16 @@ class CoreClient(
     }
 
     suspend fun channels(mode: Mode): List<ChannelTab> =
-        if (isDirectLocal(mode)) local!!.channels(mode) else get<ChannelsResponse>(v1("modes", mode.id, "channels")).channels
+        when {
+            mode == Mode.PINEDRAMA -> pine.channels()
+            isDirectLocal(mode) -> local!!.channels(mode)
+            else -> get<ChannelsResponse>(v1("modes", mode.id, "channels")).channels
+        }
 
     suspend fun feed(mode: Mode, channel: String, cursor: String = "", filter: Map<String, String> = emptyMap()): FeedPage =
-        if (isDirectLocal(mode)) {
+        if (mode == Mode.PINEDRAMA) {
+            pine.feed(channel, cursor, filter)
+        } else if (isDirectLocal(mode)) {
             local!!.feed(mode, channel, cursor, filter)
         } else {
             get<FeedPage>(
@@ -182,7 +260,9 @@ class CoreClient(
         }
 
     suspend fun detail(card: MediaCard): Detail =
-        if (isDirectLocal(card.source)) {
+        if (card.source == Mode.PINEDRAMA) {
+            pine.detail(card.id)
+        } else if (isDirectLocal(card.source)) {
             local!!.detail(card)
         } else {
             get(
@@ -194,7 +274,9 @@ class CoreClient(
         }
 
     suspend fun comments(mode: Mode, id: String, cursor: String = ""): CommentPage =
-        if (isDirectLocal(mode)) {
+        if (mode == Mode.PINEDRAMA) {
+            CommentPage()
+        } else if (isDirectLocal(mode)) {
             local!!.comments(mode, id, cursor)
         } else {
             get(v1("modes", mode.id, "comments").addQueryParameter("id", id).addQueryParameter("cursor", cursor))
@@ -202,7 +284,8 @@ class CoreClient(
 
     // --- search ---
 
-    suspend fun search(query: String, mode: Mode? = null, cursor: String = ""): SearchResponse {
+    suspend fun search(query: String, mode: Mode? = null, cursor: String = "", language: String = "en"): SearchResponse {
+        if (mode == Mode.PINEDRAMA) return pine.search(query, language)
         if (mode != null) {
             if (isDirectLocal(mode)) return local!!.search(query, mode, cursor)
             return get(
@@ -238,7 +321,9 @@ class CoreClient(
     }
 
     suspend fun suggest(query: String, mode: Mode? = null): SuggestResponse =
-        if (mode != null && isDirectLocal(mode)) {
+        if (mode == Mode.PINEDRAMA) {
+            SuggestResponse()
+        } else if (mode != null && isDirectLocal(mode)) {
             local!!.suggest(query, mode)
         } else {
             get(v1("search", "suggest").addQueryParameter("q", query).addQueryParameter("mode", mode?.id ?: "all"))
@@ -252,10 +337,15 @@ class CoreClient(
     // --- playback ---
 
     suspend fun play(request: PlayRequest): PlaySession =
-        if (playsLocally(request.source)) local!!.play(request) else post(v1("play"), request)
+        when {
+            request.source == Mode.PINEDRAMA -> pine.play(request)
+            playsLocally(request.source) -> local!!.play(request)
+            else -> post(v1("play"), request)
+        }
 
     suspend fun reportProgress(report: ProgressReport) {
-        if (playsLocally(report.source)) local!!.reportProgress(report)
+        if (report.source == Mode.PINEDRAMA) pine.save(report)
+        else if (playsLocally(report.source)) local!!.reportProgress(report)
         else post<ProgressReport, Unit>(v1("play", "progress"), report)
     }
 
@@ -270,6 +360,260 @@ class CoreClient(
 
     suspend fun subtitleText(url: String): String = text(resolve(url))
 
+    internal suspend fun dramaSubtitleText(value: String): String = withContext(Dispatchers.IO) {
+        val url = value.toHttpUrl()
+        require(url.isHttps && url.username.isEmpty() && url.password.isEmpty())
+        val request = Request.Builder().url(url).build()
+        defaultHttp().newBuilder().followRedirects(true).followSslRedirects(true).build().newCall(request).await().use { response ->
+            val body = response.body?.source()
+            if (!response.isSuccessful || body == null || body.request(524_289)) throw IOException("字幕轨道无法读取")
+            body.readUtf8()
+        }
+    }
+
+    internal suspend fun translateDramaSubtitles(body: String): List<String> {
+        val url = shortDramaBase.newBuilder().addPathSegments("v1/short-drama/translate").build()
+        val response = execute("POST", url, body.toRequestBody(JSON), transport = shortDramaTransport, logged = false)
+        val items = org.json.JSONObject(response).getJSONArray("translations")
+        return (0 until items.length()).map(items::getString)
+    }
+
+    private val shortDramaTransCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val shortDramaBilingualCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+    private val shortDramaCueCache = android.util.LruCache<String, List<dev.margbug.mydouyin.tv.player.Cue>>(48)
+    private val shortDramaSubtitleTransport by lazy {
+        shortDramaTransport.newBuilder()
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(65, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    internal fun cachedShortDramaSubtitles(provider: String, seriesId: String, episodeId: String, lang: String): List<dev.margbug.mydouyin.tv.player.Cue>? =
+        shortDramaCueCache.get("$provider:$seriesId:$episodeId:$lang")
+
+    internal suspend fun fetchShortDramaBilingualSubtitles(
+        provider: String,
+        seriesId: String,
+        episodeId: String,
+        lang: String,
+    ): List<dev.margbug.mydouyin.tv.player.Cue> {
+        val cacheKey = "$provider:$seriesId:$episodeId:$lang"
+        shortDramaCueCache.get(cacheKey)?.let { return it }
+        val url = shortDramaBase.newBuilder()
+            .addPathSegments("v1/short-drama")
+            .addPathSegment(provider)
+            .addPathSegment("series")
+            .addPathSegment(seriesId)
+            .addPathSegment("episodes")
+            .addPathSegment(episodeId)
+            .addPathSegment("subtitles")
+            .addQueryParameter("lang", lang)
+            .build()
+        val raw = execute("GET", url, body = null, transport = shortDramaSubtitleTransport, logged = false)
+        val obj = org.json.JSONObject(raw)
+        val arr = obj.optJSONArray("cues") ?: return emptyList()
+        val cues = ArrayList<dev.margbug.mydouyin.tv.player.Cue>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val startMs = item.optLong("startMs", -1L)
+            val endMs = item.optLong("endMs", -1L)
+            if (startMs < 0L || endMs <= startMs) continue
+            val zh = item.optString("zh").trim()
+            val orig = item.optString("orig").trim()
+            val lines = buildList {
+                if (zh.isNotEmpty()) add(zh)
+                if (orig.isNotEmpty() && !orig.equals(zh, ignoreCase = true)) add(orig)
+            }
+            if (lines.isNotEmpty()) cues += dev.margbug.mydouyin.tv.player.Cue(startMs, endMs, lines)
+        }
+        if (cues.isNotEmpty()) shortDramaCueCache.put(cacheKey, cues)
+        return cues
+    }
+
+    internal suspend fun translateLiveSubtitleBilingual(raw: String, sourceLang: String = "en"): Pair<String, String>? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        shortDramaBilingualCache[text]?.let { return it }
+        val isCjk = isMostlyChineseText(text)
+        val isAsciiEnglish = !isCjk && sourceLang.substringBefore('-').equals("en", ignoreCase = true) &&
+            text.all { it.code < 128 }
+        val url = shortDramaBase.newBuilder().addPathSegments("v1/short-drama/translate").build()
+        val pair: Pair<String, String>? = runCatching {
+            when {
+                isAsciiEnglish -> {
+                    val body = org.json.JSONObject().apply {
+                        put("source", "en")
+                        put("target", "zh-CN")
+                        put("text", org.json.JSONArray(listOf(text)))
+                    }.toString()
+                    val zh = translateDramaSubtitles(body).firstOrNull()?.trim().orEmpty()
+                    if (zh.isNotEmpty()) zh to text else null
+                }
+                isCjk -> {
+                    val body = org.json.JSONObject().apply {
+                        put("source", "zh-CN")
+                        put("target", "en")
+                        put("text", org.json.JSONArray(listOf(text)))
+                    }.toString()
+                    val en = translateDramaSubtitles(body).firstOrNull()?.trim().orEmpty()
+                    if (en.isNotEmpty()) text to en else null
+                }
+                else -> {
+                    val body = org.json.JSONObject().apply {
+                        put("target", "zh-en")
+                        put("text", org.json.JSONArray(listOf(text)))
+                    }.toString()
+                    val response = execute("POST", url, body.toRequestBody(JSON), transport = shortDramaTransport, logged = false)
+                    val obj = org.json.JSONObject(response)
+                    val zh = obj.optJSONArray("zh")?.optString(0)?.trim().orEmpty()
+                    val en = obj.optJSONArray("en")?.optString(0)?.trim().orEmpty()
+                    if (zh.isNotEmpty() || en.isNotEmpty()) (zh.ifEmpty { text } to en.ifEmpty { text }) else null
+                }
+            }
+        }.getOrNull()
+        if (pair != null) {
+            if (shortDramaBilingualCache.size > 4000) shortDramaBilingualCache.clear()
+            shortDramaBilingualCache[text] = pair
+        }
+        return pair
+    }
+
+    internal suspend fun translateShortDramaBilingual(texts: List<String>): List<Pair<String, String>> {
+        if (texts.isEmpty()) return emptyList()
+        val result = texts.map { it to it }.toMutableList()
+        val pendingUnique = ArrayList<String>()
+        val uniqueIdx = HashMap<String, Int>()
+        val slots = ArrayList<Pair<Int, Int>>()
+        texts.forEachIndexed { idx, raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return@forEachIndexed
+            val cached = shortDramaBilingualCache[trimmed]
+            if (cached != null) {
+                result[idx] = cached
+                return@forEachIndexed
+            }
+            val uid = uniqueIdx.getOrPut(trimmed) {
+                pendingUnique.add(trimmed)
+                pendingUnique.lastIndex
+            }
+            slots.add(idx to uid)
+        }
+        if (pendingUnique.isEmpty()) return result
+        val batches = ArrayList<List<String>>()
+        var cursor = 0
+        while (cursor < pendingUnique.size) {
+            val batch = ArrayList<String>()
+            var chars = 0
+            while (cursor < pendingUnique.size && batch.size < 20) {
+                val item = pendingUnique[cursor].take(900)
+                if (batch.isNotEmpty() && chars + item.length > 1300) break
+                batch.add(item)
+                chars += item.length
+                cursor++
+            }
+            batches.add(batch)
+        }
+        val url = shortDramaBase.newBuilder().addPathSegments("v1/short-drama/translate").build()
+        val translatedUnique = coroutineScope {
+            batches.chunked(4).flatMap { group ->
+                group.map { batch ->
+                    async {
+                        val body = org.json.JSONObject().apply {
+                            put("target", "zh-en")
+                            put("text", org.json.JSONArray(batch))
+                        }.toString()
+                        runCatching {
+                            val response = execute("POST", url, body.toRequestBody(JSON), transport = shortDramaTransport, logged = false)
+                            val obj = org.json.JSONObject(response)
+                            val zhArr = obj.getJSONArray("zh")
+                            val enArr = obj.getJSONArray("en")
+                            if (zhArr.length() == batch.size && enArr.length() == batch.size) {
+                                (0 until batch.size).map { i ->
+                                    zhArr.getString(i).ifBlank { batch[i] } to enArr.getString(i).ifBlank { batch[i] }
+                                }
+                            } else {
+                                batch.map { it to it }
+                            }
+                        }.getOrElse { batch.map { it to it } }
+                    }
+                }.flatMap { it.await() }
+            }
+        }
+        if (shortDramaBilingualCache.size > 4000) shortDramaBilingualCache.clear()
+        pendingUnique.forEachIndexed { uid, orig ->
+            val pair = translatedUnique.getOrNull(uid) ?: (orig to orig)
+            shortDramaBilingualCache[orig] = pair
+        }
+        slots.forEach { (idx, uid) ->
+            translatedUnique.getOrNull(uid)?.let { result[idx] = it }
+        }
+        return result
+    }
+
+    internal suspend fun translateShortDramaTexts(texts: List<String>): List<String> {
+        if (texts.isEmpty()) return emptyList()
+        val result = texts.toMutableList()
+        val pendingUnique = ArrayList<String>()
+        val uniqueIdx = HashMap<String, Int>()
+        val slots = ArrayList<Pair<Int, Int>>()
+        texts.forEachIndexed { idx, raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || isMostlyChineseText(trimmed)) return@forEachIndexed
+            val cached = shortDramaTransCache[trimmed]
+            if (cached != null) {
+                result[idx] = cached
+                return@forEachIndexed
+            }
+            val uid = uniqueIdx.getOrPut(trimmed) {
+                pendingUnique.add(trimmed)
+                pendingUnique.lastIndex
+            }
+            slots.add(idx to uid)
+        }
+        if (pendingUnique.isEmpty()) return result
+        val batches = ArrayList<List<String>>()
+        var cursor = 0
+        while (cursor < pendingUnique.size) {
+            val batch = ArrayList<String>()
+            var chars = 0
+            while (cursor < pendingUnique.size && batch.size < 24) {
+                val item = pendingUnique[cursor].take(900)
+                if (batch.isNotEmpty() && chars + item.length > 1400) break
+                batch.add(item)
+                chars += item.length
+                cursor++
+            }
+            batches.add(batch)
+        }
+        val translatedUnique = coroutineScope {
+            batches.chunked(4).flatMap { group ->
+                group.map { batch ->
+                    async {
+                        val body = org.json.JSONObject().apply {
+                            put("target", "zh-CN")
+                            put("text", org.json.JSONArray(batch))
+                        }.toString()
+                        val translated = runCatching { translateDramaSubtitles(body) }.getOrElse { batch }
+                        if (translated.size == batch.size) translated else batch
+                    }
+                }.flatMap { it.await() }
+            }
+        }
+        if (shortDramaTransCache.size > 4000) shortDramaTransCache.clear()
+        pendingUnique.forEachIndexed { uid, orig ->
+            val trans = translatedUnique.getOrNull(uid)?.ifBlank { orig } ?: orig
+            shortDramaTransCache[orig] = trans
+        }
+        slots.forEach { (idx, uid) ->
+            translatedUnique.getOrNull(uid)?.takeIf { it.isNotBlank() }?.let { result[idx] = it }
+        }
+        return result
+    }
+
+    fun pineRecentSearches(): List<String> = pine.recentSearches()
+    fun savePineRecentSearch(query: String) = pine.saveRecentSearch(query)
+    fun deletePineRecentSearch(query: String) = pine.deleteRecentSearch(query)
+
     /** Opens a live danmaku stream; the caller closes the returned socket. */
     fun danmakuSocket(wsEndpoint: String, listener: WebSocketListener): WebSocket =
         http.newWebSocket(Request.Builder().url(resolve(wsEndpoint)).build(), listener)
@@ -278,20 +622,24 @@ class CoreClient(
 
     suspend fun history(limit: Int = 60): List<MediaCard> {
         val primary = get<HistoryResponse>(v1("hub", "history").addQueryParameter("limit", limit.toString())).items
-        val l = local ?: return primary
+        val l = local ?: return (primary + localPineHistory()).sortedByDescending { it.watchedAt.orEmpty() }.take(limit)
         val localItems = runCatching { l.history(limit) }.getOrDefault(emptyList()).filter { it.source in PLAYED_LOCALLY }
-        val merged = (primary.filter { it.source !in PLAYED_LOCALLY } + localItems)
+        val merged = (primary.filter { it.source !in PLAYED_LOCALLY } + localItems + localPineHistory())
             .sortedByDescending { it.watchedAt.orEmpty() }
         return merged.take(limit)
     }
 
     suspend fun deleteHistory(source: Mode, id: String) {
-        if (playsLocally(source)) {
+        if (source == Mode.PINEDRAMA) {
+            pine.deleteHistory(id)
+        } else if (playsLocally(source)) {
             local!!.deleteHistory(source, id)
         } else {
             send<Unit>("DELETE", v1("hub", "history").addQueryParameter("source", source.id).addQueryParameter("id", id))
         }
     }
+
+    fun localPineHistory(): List<MediaCard> = runCatching { pine.history() }.getOrDefault(emptyList())
 
     // --- MyTV sources, disks, live ---
 
@@ -526,6 +874,18 @@ class CoreClient(
                 "${java.net.URLEncoder.encode(k, "UTF-8")}=${java.net.URLEncoder.encode(v, "UTF-8")}"
             }
     }
+}
+
+private fun isMostlyChineseText(text: String): Boolean {
+    var cjk = 0
+    var latin = 0
+    for (ch in text) {
+        when {
+            ch in '\u3400'..'\u4DBF' || ch in '\u4E00'..'\u9FFF' || ch in '\uF900'..'\uFAFF' -> cjk++
+            ch in 'A'..'Z' || ch in 'a'..'z' -> latin++
+        }
+    }
+    return cjk > 0 && (cjk >= latin || cjk * 3 >= cjk + latin)
 }
 
 private fun String.toHttpUrlOrNullSafe(): HttpUrl? = runCatching { toHttpUrl() }.getOrNull()

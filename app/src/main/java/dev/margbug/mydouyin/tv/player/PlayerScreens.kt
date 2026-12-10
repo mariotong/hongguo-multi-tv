@@ -135,13 +135,19 @@ fun PlayerSurface(pb: PlaybackController, modifier: Modifier = Modifier) {
             SurfaceView(it).also { v -> own[0] = v }
         },
         modifier = modifier,
-        update = { view -> player?.setVideoSurfaceView(view) },
+        update = { view ->
+            player?.setVideoSurfaceView(view)
+            pb.attachVideoSurface(view)
+        },
     )
     // Clear only this view when PlayerSurface actually leaves composition (not when player transitions null -> ExoPlayer).
     DisposableEffect(Unit) {
         onDispose {
             ClientLog.log("player", "surface dispose")
-            own[0]?.let { v -> runCatching { currentPlayer?.clearVideoSurfaceView(v) } }
+            own[0]?.let { v ->
+                pb.detachVideoSurface(v)
+                runCatching { currentPlayer?.clearVideoSurfaceView(v) }
+            }
         }
     }
 }
@@ -187,28 +193,44 @@ fun DanmakuLayer(pb: PlaybackController, settings: TvSettings, live: Boolean, mo
     }
 }
 
-/** Current subtitle lines, bilingual when the setting allows. */
+/** Current subtitle lines, bilingual when the setting allows (soft cues or live on-device OCR). */
 @Composable
 fun SubtitleLayer(pb: PlaybackController, settings: TvSettings, modifier: Modifier = Modifier) {
-    val cues = pb.cues ?: return
     if (!settings.subtitlesEnabled) return
-    var lines by remember { mutableStateOf(emptyList<String>()) }
+    val cues = pb.cues
+    var timedLines by remember { mutableStateOf(emptyList<String>()) }
     LaunchedEffect(cues, settings.subtitlesBilingual) {
+        if (cues == null) {
+            timedLines = emptyList()
+            return@LaunchedEffect
+        }
         while (true) {
-            lines = cues.linesAt(pb.positionMs(), settings.subtitlesBilingual)
+            timedLines = cues.linesAt(pb.positionMs(), settings.subtitlesBilingual)
             delay(100)
         }
     }
+    val lines = if (cues != null) {
+        timedLines
+    } else {
+        val live = pb.liveSubtitleLines
+        if (settings.subtitlesBilingual) live else live.take(1)
+    }
     if (lines.isEmpty()) return
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(
+        modifier
+            .background(Color(0xA6000000), RoundedCornerShape(10.dp))
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         lines.forEachIndexed { i, line ->
             Text(
                 line,
                 textAlign = TextAlign.Center,
                 style = TextStyle(
                     fontSize = (if (i == 0) 24f else 18f).times(settings.subtitleFontScale).sp,
-                    color = if (i == 0) Color.White else Color(0xFFE5E5EA),
-                    fontWeight = FontWeight.Medium,
+                    color = if (i == 0) Color.White else Color(0xFFDCE1EA),
+                    fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal,
                     shadow = Shadow(Color.Black, Offset(2f, 2f), 4f),
                 ),
             )
@@ -452,7 +474,7 @@ private fun drawerTabs(s: PlaySession) = buildList {
     if (s.routes.size > 1) add(DrawerTab.ROUTES)
     if (s.qualities.isNotEmpty()) add(DrawerTab.QUALITY)
     if (!s.isLive) add(DrawerTab.SPEED)
-    if (s.subtitles.isNotEmpty()) add(DrawerTab.SUBTITLES)
+    if (s.subtitles.isNotEmpty() || s.source == Mode.PINEDRAMA) add(DrawerTab.SUBTITLES)
     if (s.danmaku.supported) add(DrawerTab.DANMAKU)
     add(DrawerTab.FRAME)
     if (!s.isLive) add(DrawerTab.SLEEP)
@@ -595,6 +617,9 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                         PillButton("${sp.toString().removeSuffix(".0")}×", { pb.setPlaybackSpeed(sp); picked() }, selected = pb.speed == sp)
                     }
                     DrawerTab.SUBTITLES -> {
+                        if (pb.subtitleStatus.isNotBlank()) {
+                            item { Text(pb.subtitleStatus, modifier = Modifier.padding(12.dp), color = TvColors.textDim) }
+                        }
                         item { PillButton("关闭", { vm.updateSettings { it.copy(subtitlesEnabled = false) }; pb.selectSubtitle(null) }, selected = pb.subtitleId == null) }
                         items(s.subtitles, key = { it.id }) { t ->
                             PillButton(t.label, { vm.updateSettings { it.copy(subtitlesEnabled = true) }; pb.selectSubtitle(t) }, selected = pb.subtitleId == t.id)
@@ -1366,6 +1391,32 @@ private fun SideDrawer(vm: AppViewModel, s: PlaySession, cleanScreen: Boolean, t
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 8.dp),
                 ) {
+                    if (s.source == Mode.PINEDRAMA) {
+                        item("subtitles") {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("字幕", style = MaterialTheme.typography.labelLarge, color = TvColors.textDim)
+                                if (pb.subtitleStatus.isNotBlank()) {
+                                    Text(pb.subtitleStatus, style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+                                }
+                                if (s.subtitles.isNotEmpty()) {
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        item {
+                                            PillButton("关闭", {
+                                                vm.updateSettings { it.copy(subtitlesEnabled = false) }
+                                                pb.selectSubtitle(null)
+                                            }, selected = pb.subtitleId == null)
+                                        }
+                                        items(s.subtitles, key = { it.id }) { track ->
+                                            PillButton(track.label, {
+                                                vm.updateSettings { it.copy(subtitlesEnabled = true) }
+                                                pb.selectSubtitle(track)
+                                            }, selected = pb.subtitleId == track.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item("speed") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("播放倍速", style = MaterialTheme.typography.labelLarge, color = TvColors.textDim)

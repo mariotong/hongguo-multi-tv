@@ -42,6 +42,7 @@ android {
         buildConfigField("String", "MULTI_TV_OPENAPI_URL", escapeForBuildConfig(resolvedMultiUrl))
         buildConfigField("String", "HONGGUO_OPENAPI_BASE_URL", escapeForBuildConfig(resolvedHongguoBase))
         buildConfigField("String", "OPENAPI_KEY", escapeForBuildConfig(resolvedKey))
+        buildConfigField("boolean", "API_SHORT_ONLY", (System.getenv("MULTI_TV_API_SHORT_ONLY") == "1").toString())
 
         val rawVersion = (System.getenv("MULTI_TV_VERSION") ?: "1.0.0").trim()
         val semver = Regex("(\\d+)\\.(\\d+)\\.(\\d+)").find(rawVersion)
@@ -126,6 +127,7 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-compose:3.6.3")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
     implementation("com.google.zxing:core:3.5.4")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")

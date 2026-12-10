@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
+import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.AuthStatus
 import dev.margbug.mydouyin.tv.core.ChannelKind
 import dev.margbug.mydouyin.tv.core.ChannelTab
@@ -42,6 +43,7 @@ import dev.margbug.mydouyin.tv.core.NativeReverseBridge
 import dev.margbug.mydouyin.tv.core.ClientAuthStore
 import dev.margbug.mydouyin.tv.core.ClientLog
 import dev.margbug.mydouyin.tv.core.OpenApiConfig
+import dev.margbug.mydouyin.tv.core.DramaTranslateMode
 import dev.margbug.mydouyin.tv.core.OpenApiPrefs
 import dev.margbug.mydouyin.tv.core.UiModePref
 import dev.margbug.mydouyin.tv.core.PairRequest
@@ -115,6 +117,7 @@ data class FeedState(
     val loadingMore: Boolean = false,
     val loadMoreError: String = "",
     val loadingShelves: Set<String> = emptySet(),
+    val refreshError: String = "",
 )
 
 enum class SideDrawerTab(val label: String) {
@@ -215,14 +218,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var lastBackAt = 0L
 
     // --- browsing ---
-    var modes by mutableStateOf(Mode.entries.map { ModeInfo(it) })
+    val apiShortOnly: Boolean get() = BuildConfig.API_SHORT_ONLY
+
+    var modes by mutableStateOf((if (apiShortOnly) listOf(Mode.PINEDRAMA) else Mode.entries).map { ModeInfo(it) })
         private set
-    var mode by mutableStateOf(Mode.HONGGUO)
+    var mode by mutableStateOf(if (apiShortOnly) Mode.PINEDRAMA else Mode.HONGGUO)
         private set
     var openApiConfig by mutableStateOf(OpenApiPrefs.load(app))
         private set
     /** 红果's lists shown as a feed: entering one plays it, ↑/↓ stepping its dramas, as Douyin does. */
-    var hongguoFeed by mutableStateOf(OpenApiPrefs.loadHongguoFeed(app))
+    var hongguoFeed by mutableStateOf(!apiShortOnly && OpenApiPrefs.loadHongguoFeed(app))
+        private set
+    var dramaTranslateMode by mutableStateOf(OpenApiPrefs.loadDramaTranslateMode(app))
         private set
     var uiModePref by mutableStateOf(OpenApiPrefs.loadUiMode(app))
         private set
@@ -340,9 +347,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         restoreFocusAfterOverlay()
     }
 
-    fun saveOpenApiConfig(multiTvUrl: String, apiKey: String, hongguoApiBase: String) {
+    fun saveOpenApiConfig(config: OpenApiConfig) {
         val app = getApplication<Application>()
-        OpenApiPrefs.save(app, multiTvUrl, apiKey, hongguoApiBase)
+        OpenApiPrefs.save(app, config)
         openApiConfig = OpenApiPrefs.load(app)
         openApiDialogVisible = false
         showToast("正在应用 OpenAPI 配置并重连…")
@@ -441,10 +448,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val app = getApplication<Application>()
             openApiConfig = OpenApiPrefs.load(app)
+            val localSettings = if (apiShortOnly) withContext(Dispatchers.IO) {
+                responses.read(SETTINGS_KEY, TvSettings.serializer())
+            } else null
             dropCachesOfAnotherCore(app, openApiConfig)
-            logClient = logClientFor(openApiConfig, ClientAuthStore.clientId(app))
+            logClient = if (apiShortOnly) null else logClientFor(openApiConfig, ClientAuthStore.clientId(app))
             logUploadJob?.cancel()
-            logUploadJob = launch {
+            logUploadJob = if (apiShortOnly) null else launch {
                 while (true) {
                     uploadLogs()
                     delay(LOG_UPLOAD_MS)
@@ -471,6 +481,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         clientAuthHeader = { ClientAuthStore.headerValue(app) },
                         onCredentialSaved = { mode, cred -> ClientAuthStore.save(app, mode, cred) },
                         onCredentialCleared = { mode -> ClientAuthStore.remove(app, mode) },
+                        pineBaseUrl = openApiConfig.hongguoApiBase,
+                        pineHistory = app.getSharedPreferences("pinedrama_history", android.content.Context.MODE_PRIVATE),
+                        dramaTranslateMode = { dramaTranslateMode },
                     )
                     client = c
                     isRemoteOpenApi = r.endpoint.remoteOpenApi
@@ -486,12 +499,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     localBridge = localClient?.let { NativeReverseBridge(app, it, viewModelScope).also { b -> b.start() } }
                     core = CoreUi.Ready
                     eventsJob?.cancel()
+                    localEventsJob?.cancel()
+                    if (apiShortOnly) {
+                        settings = (localSettings ?: TvSettings()).copy(defaultMode = Mode.PINEDRAMA)
+                        keepSettings(settings)
+                        channels = Load.Loading
+                        selectMode(Mode.PINEDRAMA)
+                        refreshHistory()
+                        return@launch
+                    }
                     eventsJob = launch {
                         c.events(onConnected = {
                             if (!r.endpoint.remoteOpenApi) viewModelScope.launch { refreshCompanion() }
                         }).collect(::onEvent)
                     }
-                    localEventsJob?.cancel()
                     localEventsJob = localClient?.let { lc -> launch { lc.events().collect(::onEvent) } }
                     // Mode labels are not needed to pick the default mode: fetch them alongside settings
                     // instead of adding a round trip before the first channel/feed request.
@@ -582,6 +603,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             return false
         }
+        if (apiShortOnly && input.key == RemoteKey.MENU && remote is RemoteState.Browse) {
+            if (input.phase == KeyPhase.DOWN) showPage(Page.SETTINGS)
+            return true
+        }
         if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN && remote == RemoteState.DetailSheet && playerReturn != null) {
             returnFromDetailToPlayer()
             return true
@@ -604,6 +629,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Back inside a pane with its own depth (disk folders, the pairing pad) steps back there first. */
     private fun backInsidePage(): Boolean = when {
+        page == Page.FEED && mode == Mode.PINEDRAMA && !feeds[feedKey(mode, channelId.orEmpty())]?.filter?.get("category").isNullOrBlank() -> {
+            setFilter("category", "")
+            true
+        }
         page == Page.COMPANION && pairing != null -> { cancelPairing(); true }
         page == Page.FEED && currentChannel()?.kind == ChannelKind.DISK && disk != null -> diskUp()
         else -> false
@@ -617,6 +646,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun intent(intent: UiIntent) {
+        if (apiShortOnly && intent == UiIntent.OpenModePicker) return
         apply(RemoteMachine.onIntent(remote, intent))
     }
 
@@ -821,6 +851,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun modeInfo(m: Mode = mode): ModeInfo = modes.firstOrNull { it.id == m } ?: ModeInfo(m)
 
     fun selectMode(m: Mode) {
+        if (apiShortOnly && m != Mode.PINEDRAMA) return
         ClientLog.log("nav", "mode", "mode" to m)
         if (m != mode || channels !is Load.Ready) {
             mode = m
@@ -857,7 +888,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ChannelKind.SOURCES -> refreshSources()
             ChannelKind.DISK -> refreshSources()
             ChannelKind.LIVE -> if (mode == Mode.TVBOX) refreshLiveGroups() else ensureFeed(mode, tab.id)
-            else -> ensureFeed(mode, tab.id, cacheable = tab.kind == ChannelKind.GRID || tab.kind == ChannelKind.SHORT_FEED)
+            else -> ensureFeed(mode, tab.id, cacheable = (tab.kind == ChannelKind.GRID || tab.kind == ChannelKind.SHORT_FEED) &&
+                mode != Mode.PINEDRAMA)
         }
     }
 
@@ -866,10 +898,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         page = p
         when (p) {
             Page.HISTORY -> refreshHistory()
-            Page.SETTINGS -> viewModelScope.launch { refreshAuth() }
+            Page.SETTINGS -> if (!apiShortOnly) viewModelScope.launch { refreshAuth() } else Unit
             Page.COMPANION -> viewModelScope.launch { refreshCompanion() }
-            Page.SEARCH -> if (search.suggest.hot.isEmpty()) loadSuggest()
+            Page.SEARCH -> {
+                if (mode == Mode.PINEDRAMA && search.layout == KeyboardLayout.T9) {
+                    search = search.copy(layout = KeyboardLayout.LETTERS, t9Digits = "")
+                }
+                loadSuggest()
+            }
             Page.FEED -> Unit
+        }
+    }
+
+    fun toggleDramaTranslate() {
+        val next = dramaTranslateMode.next()
+        dramaTranslateMode = next
+        OpenApiPrefs.saveDramaTranslateMode(getApplication(), next)
+        feeds.keys.filter { it.startsWith("${Mode.PINEDRAMA.id}/") }.forEach { feeds.remove(it) }
+        val toast = when (next) {
+            DramaTranslateMode.BILINGUAL -> "已切换为中英双语显示"
+            DramaTranslateMode.ZH -> "已切换为仅中文翻译"
+            DramaTranslateMode.OFF -> "已切换为海外短剧原文"
+        }
+        showToast(toast)
+        if (mode == Mode.PINEDRAMA) {
+            if (page == Page.SEARCH && search.submitted.isNotBlank()) {
+                submitSearch(search.submitted)
+            } else {
+                val filter = channelId?.let { feeds[feedKey(Mode.PINEDRAMA, it)]?.filter }.orEmpty()
+                channelId?.let { loadFeed(Mode.PINEDRAMA, it, filter) }
+            }
         }
     }
 
@@ -941,6 +999,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val m = mode
         val ch = channelId ?: return
         val key = feedKey(m, ch)
+        val current = feeds[key]
+        if (m == Mode.PINEDRAMA && current?.load is Load.Ready) {
+            val c = client ?: return
+            if (current.loadingMore) return
+            val pending = current.copy(loadingMore = true, refreshError = "")
+            feeds[key] = pending
+            viewModelScope.launch {
+                val result = runCatching { c.feed(m, ch, filter = current.filter) }
+                if (feeds[key] !== pending) return@launch
+                feeds[key] = result.fold(
+                    onSuccess = { FeedState(Load.Ready(it), current.filter) },
+                    onFailure = { current.copy(refreshError = errorOf(it).message) },
+                )
+                if (result.isSuccess) {
+                    feedFocus[key] = 0
+                    saveFeedSoon(key)
+                }
+            }
+            return
+        }
         val filter = feeds[key]?.filter ?: emptyMap()
         ClientLog.log("nav", "refresh feed", "feed" to key)
         feedSaveJobs.remove(key)?.cancel()
@@ -961,7 +1039,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setFilter(key: String, value: String) {
         val ch = channelId ?: return
         val old = feeds[feedKey(mode, ch)]?.filter ?: emptyMap()
+        if (mode == Mode.PINEDRAMA && old[key] == value) return
         val next = when {
+            mode == Mode.PINEDRAMA && key == "studio" -> mapOf("studio" to value)
+            mode == Mode.PINEDRAMA && key == "lang" -> old - "category" + (key to value)
             mode == Mode.TVBOX && key == "site" -> mapOf("site" to value)
             mode == Mode.TVBOX && key == "type" -> buildMap {
                 old["site"]?.takeIf { it.isNotEmpty() }?.let { put("site", it) }
@@ -985,6 +1066,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     shown = FeedState(Load.Ready(p), filter)
                     feeds[key] = shown
                     feedFocus[key] = 0
+                    if (m == Mode.PINEDRAMA && mode == m && channelId == channel &&
+                        !filter["category"].isNullOrBlank() && p.items.isNotEmpty()
+                    ) restoreFocusKey = FOCUS_FIRST
                     saveFeedSoon(key)
                 }
             }
@@ -1031,6 +1115,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     items = curPage.items + freshItems,
                     nextCursor = next.nextCursor,
                     hasMore = next.hasMore,
+                    stale = curPage.stale || next.stale,
                 )
                 feeds[key] = latest.copy(load = Load.Ready(merged), loadingMore = false, loadMoreError = "")
                 saveFeedSoon(key)
@@ -1405,7 +1490,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         playback.cancelRecovery()
         val pos = (playback.positionMs() / 1000).toInt().takeIf { it > 0 }
         showToast("正在重试播放…")
-        resolve(r, pos)
+        resolve(r, pos, recovering = r.source == Mode.PINEDRAMA)
     }
 
     fun cancelAutoRecovery() {
@@ -1752,9 +1837,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- search
 
     fun typeKey(key: String) {
+        val appended = if (key == "␣") " " else key
         search = when (search.layout) {
-            KeyboardLayout.T9 -> search.copy(t9Digits = search.t9Digits + key)
-            KeyboardLayout.LETTERS -> search.copy(text = search.text + key)
+            KeyboardLayout.T9 -> if (key == "␣") search else search.copy(t9Digits = search.t9Digits + key)
+            KeyboardLayout.LETTERS -> search.copy(text = search.text + appended)
         }
         loadSuggest()
     }
@@ -1784,6 +1870,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         val q = search.text
         suggestJob?.cancel()
+        if (mode == Mode.PINEDRAMA) {
+            val recent = c.pineRecentSearches()
+            val hot = OVERSEAS_HOT_QUERIES
+            val filtered = if (q.isBlank()) emptyList() else (recent + hot).filter { it.contains(q, ignoreCase = true) }.distinct()
+            search = search.copy(suggest = SuggestResponse(hot = hot, recent = recent, suggestions = filtered))
+            return
+        }
         suggestJob = viewModelScope.launch {
             if (q.isEmpty()) {
                 cachedThenFresh("suggest", SuggestResponse.serializer(), { if (search.text.isEmpty()) search = search.copy(suggest = it) }) { c.suggest(q) }
@@ -1805,9 +1898,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val q = query.trim()
         if (q.isEmpty()) return
         val c = client ?: return
-        search = search.copy(submitted = q, results = Load.Loading)
+        val source = mode.takeIf { it == Mode.PINEDRAMA }
+        if (source == Mode.PINEDRAMA) c.savePineRecentSearch(q)
+        val lang = channelId?.let { feeds[feedKey(mode, it)]?.filter?.get("lang") } ?: "en"
+        search = search.copy(text = q, submitted = q, results = Load.Loading)
         viewModelScope.launch {
-            val r = runCatching { c.search(q) }
+            val r = runCatching { c.search(q, source, language = lang) }
             if (search.submitted == q) search = search.copy(results = r.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) }))
             loadSuggest()
         }
@@ -1815,6 +1911,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteRecent(query: String) {
         val c = client ?: return
+        if (mode == Mode.PINEDRAMA) {
+            c.deletePineRecentSearch(query)
+            loadSuggest()
+            return
+        }
         viewModelScope.launch {
             runCatching { c.deleteRecent(query) }.onSuccess { loadSuggest() }.onFailure(::showError)
         }
@@ -1824,9 +1925,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshHistory() {
         val c = client ?: return
+        if (apiShortOnly) {
+            history = Load.Ready(c.localPineHistory())
+            return
+        }
         viewModelScope.launch {
             cachedThenFresh("history", ListSerializer(MediaCard.serializer()), { history = Load.Ready(it) }) { c.history() }
-                .onFailure { if (history !is Load.Ready) history = Load.Failed(errorOf(it)) }
+                .onFailure {
+                    if (history !is Load.Ready) {
+                        val local = c.localPineHistory()
+                        history = if (local.isNotEmpty()) Load.Ready(local) else Load.Failed(errorOf(it))
+                    }
+                }
         }
     }
 
@@ -1845,9 +1955,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- settings & accounts
 
     fun updateSettings(transform: (TvSettings) -> TvSettings) {
-        val c = client ?: return
         val next = transform(settings)
         settings = next
+        if (apiShortOnly) {
+            keepSettings(next)
+            return
+        }
+        val c = client ?: return
         viewModelScope.launch {
             runCatching { c.saveSettings(next) }.onSuccess { settings = it; keepSettings(it) }.onFailure(::showError)
         }
@@ -2170,7 +2284,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * talks to another (the local core, or another OpenAPI server), none of it is shown.
      */
     private suspend fun dropCachesOfAnotherCore(app: Application, cfg: OpenApiConfig) {
-        val source = cfg.multiTvUrl.ifEmpty { "local" }
+        val source = if (apiShortOnly) {
+            val owner = java.security.MessageDigest.getInstance("SHA-256").digest(cfg.apiKey.toByteArray())
+            "apishort:${cfg.hongguoApiBase}:${owner.joinToString("") { "%02x".format(it) }}"
+        } else cfg.multiTvUrl.ifEmpty { "local" }
         val changed = withContext(Dispatchers.IO) {
             val f = File(app.filesDir, "cache-source")
             val was = runCatching { f.readText() }.getOrNull()
@@ -2181,7 +2298,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             was != null
         }
         if (changed) {
-            ClientLog.log("core", "caches dropped", "source" to source)
+            ClientLog.log("core", "caches dropped")
             feeds.clear()
             feedFocus.clear()
             unsavedFeeds.clear()
@@ -2219,5 +2336,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         bridge?.stop()
         localBridge?.stop()
         CoreRuntime.stop()
+    }
+
+    companion object {
+        private val OVERSEAS_HOT_QUERIES = listOf(
+            "LGBT", "BL", "GL", "复仇", "总裁", "甜宠",
+            "Mafia", "Billionaire", "Werewolf", "Revenge", "CEO", "Romance", "Fantasy", "Vampire", "Contract",
+        )
     }
 }

@@ -38,7 +38,8 @@ enum class Mode(
     @SerialName("renren") RENREN("MyRenren", "人人视频", 0xFF0A84FF, false, R.drawable.mode_renren),
     @SerialName("youtube") YOUTUBE("MyYouTube", "YouTube", 0xFFFF0033, false, R.drawable.mode_youtube),
     @SerialName("douyin") DOUYIN("MyDouyin", "抖音", 0xFFFE2C55, true, R.drawable.mode_douyin),
-    @SerialName("tiktok") TIKTOK("MyTikTok", "TikTok", 0xFF25F4EE, true, R.drawable.mode_tiktok);
+    @SerialName("tiktok") TIKTOK("MyTikTok", "TikTok", 0xFF25F4EE, true, R.drawable.mode_tiktok),
+    @SerialName("pinedrama") PINEDRAMA("PineDrama", "海外短剧", 0xFF58C986, true, R.drawable.mode_pinedrama);
 
     /** The id used in URL paths, identical to the serial name. */
     val id: String get() = name.lowercase()
@@ -141,7 +142,14 @@ data class FeedPage(
     val filters: List<FilterGroup> = emptyList(),
     val nextCursor: String = "",
     val hasMore: Boolean = false,
+    val sourceLabel: String = "",
+    val sourceError: String = "",
+    val stale: Boolean = false,
+    val dramaTopics: List<DramaTopic> = emptyList(),
 )
+
+@Serializable
+data class DramaTopic(val id: String, val title: String, val count: Int)
 
 @Serializable
 data class Episode(

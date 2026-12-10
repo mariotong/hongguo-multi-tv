@@ -54,6 +54,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.ChannelKind
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.OpenApiConfig
 import dev.margbug.mydouyin.tv.core.ToastLevel
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.player.LongPlayerScreen
@@ -127,6 +128,7 @@ private fun OpenApiConfigOverlay(vm: AppViewModel) {
     var apiKey by remember(initial) { mutableStateOf(initial.apiKey) }
     var hgBase by remember(initial) { mutableStateOf(initial.hongguoApiBase) }
     val saveFocus = remember { FocusRequester() }
+    val config = initial.copy(multiTvUrl = multiUrl, apiKey = apiKey, hongguoApiBase = hgBase)
 
     OverlayFrame(Color(0xEB000000), vm::closeOpenApiDialog) {
         Column(
@@ -139,7 +141,7 @@ private fun OpenApiConfigOverlay(vm: AppViewModel) {
         ) {
             Text("OpenAPI 服务与 Key 配置", style = MaterialTheme.typography.titleLarge, color = TvColors.text)
             Text(
-                "填写远程多平台 OpenAPI 地址即可免本地 .so 跨 7 平台播放；留空则使用本地内核（红果仍直连你的红果 OpenAPI）。",
+                "填写远程多平台 OpenAPI 地址即可免本地 .so 跨平台播放；留空则使用本地内核（红果与海外短剧直连你的红果 OpenAPI）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = TvColors.textDim,
             )
@@ -147,7 +149,7 @@ private fun OpenApiConfigOverlay(vm: AppViewModel) {
             OpenApiTextField("Bearer API Key（hgk_...）", apiKey, secret = true) { apiKey = it }
             OpenApiTextField("红果 OpenAPI 地址（如 https://hongguo.example.com）", hgBase) { hgBase = it }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 6.dp)) {
-                PillButton("保存并重连", { vm.saveOpenApiConfig(multiUrl, apiKey, hgBase) }, Modifier.focusRequester(saveFocus), selected = true)
+                PillButton("保存并重连", { vm.saveOpenApiConfig(config) }, Modifier.focusRequester(saveFocus), selected = true)
                 PillButton("取消", vm::closeOpenApiDialog)
             }
             if (isTv) {

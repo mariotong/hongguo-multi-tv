@@ -30,11 +30,13 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import dev.margbug.mydouyin.tv.core.ClientLog
 import dev.margbug.mydouyin.tv.core.CoreClient
+import dev.margbug.mydouyin.tv.core.CoreException
 import dev.margbug.mydouyin.tv.core.CoreJson
 import dev.margbug.mydouyin.tv.core.DanmakuItem
 import dev.margbug.mydouyin.tv.core.DanmakuMode
 import dev.margbug.mydouyin.tv.core.DanmakuPage
 import dev.margbug.mydouyin.tv.core.MediaCard
+import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.ProgressReport
@@ -42,9 +44,12 @@ import dev.margbug.mydouyin.tv.core.StreamType
 import dev.margbug.mydouyin.tv.core.SubtitleTrack
 import dev.margbug.mydouyin.tv.core.TvSettings
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -99,8 +104,28 @@ class PlaybackController(
         private set
     var cues: CueTrack? by mutableStateOf(null)
         private set
+    var liveSubtitleLines: List<String> by mutableStateOf(emptyList())
+        private set
     var subtitleId: String? by mutableStateOf(null)
         private set
+    var subtitleStatus by mutableStateOf("")
+        private set
+    private var subtitleJob: Job? = null
+    private var prefetchSubtitleJob: Job? = null
+    private var liveOcrJob: Job? = null
+    private var liveOcr: LiveSubtitleOcr? = null
+    private var videoSurfaceRef: java.lang.ref.WeakReference<android.view.SurfaceView>? = null
+    private val translatedSubtitles = android.util.LruCache<Pair<String, List<Cue>>, List<Cue>>(24)
+
+    fun attachVideoSurface(view: android.view.SurfaceView?) {
+        videoSurfaceRef = view?.let { java.lang.ref.WeakReference(it) }
+    }
+
+    fun detachVideoSurface(view: android.view.SurfaceView?) {
+        if (view != null && videoSurfaceRef?.get() === view) {
+            videoSurfaceRef = null
+        }
+    }
 
     val danmaku = DanmakuScheduler()
     private val sleepTimer = SleepTimer()
@@ -147,7 +172,13 @@ class PlaybackController(
         override fun onPlayerError(e: PlaybackException) {
             ClientLog.log("player", "error", "code" to e.errorCodeName, "message" to e.message, "cause" to e.cause?.toString()?.take(500), "posMs" to positionMs())
             reportProgress()
-            val retryable = e.errorCode in 2000..2999 || e.errorCode == PlaybackException.ERROR_CODE_TIMEOUT
+            val httpError = generateSequence<Throwable>(e) { it.cause }
+                .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+            val challenge = httpError?.headerFields?.any { (name, values) ->
+                name.equals("cf-mitigated", ignoreCase = true) && values.any { it.equals("challenge", ignoreCase = true) }
+            } == true
+            val retryable = !challenge && httpError?.responseCode != 429 &&
+                (e.errorCode in 2000..2999 || e.errorCode == PlaybackException.ERROR_CODE_TIMEOUT)
             val req = request
             val posSec = (positionMs() / 1000L).toInt().coerceAtLeast(0)
             if (retryable && req != null && recovery.remaining) {
@@ -166,7 +197,11 @@ class PlaybackController(
                 }
             } else {
                 autoRecovering = false
-                error = "播放失败：${e.errorCodeName}"
+                error = when {
+                    challenge -> "视频片源遇到 Cloudflare 验证，已保留进度"
+                    httpError?.responseCode == 429 -> "视频片源请求过多，请稍后重试"
+                    else -> "播放失败：${e.errorCodeName}"
+                }
             }
         }
 
@@ -332,7 +367,7 @@ class PlaybackController(
         session = null
         request = null
         origin = null
-        cues = null
+        selectSubtitle(null)
         danmaku.clear()
         speed = 1f
         nearEndFiredFor = ""
@@ -346,6 +381,7 @@ class PlaybackController(
         reportProgress()
         cancelRecovery()
         progressJob?.cancel()
+        stopLiveSubtitleOcr()
         closeLive()
         player = null
         releasePlayer(p)
@@ -357,6 +393,9 @@ class PlaybackController(
         if (player != null) return
         prepare(build(), s)
         if (s.danmaku.mode == DanmakuMode.LIVE) openLiveDanmaku(s)
+        if (s.source == Mode.PINEDRAMA && settings().subtitlesEnabled && s.subtitles.isEmpty()) {
+            startLiveSubtitleOcr()
+        }
         startProgressLoop()
     }
 
@@ -411,13 +450,61 @@ class PlaybackController(
     fun positionMs(): Long = player?.currentPosition ?: resumeAtMs
     fun durationMs(): Long = player?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: ((session?.durationSec ?: 0) * 1000L)
 
-    fun selectSubtitle(track: SubtitleTrack?) {
+    fun selectSubtitle(track: SubtitleTrack?, pairedTrack: SubtitleTrack? = null) {
+        subtitleJob?.cancel()
+        prefetchSubtitleJob?.cancel()
+        stopLiveSubtitleOcr()
         subtitleId = track?.id
         cues = null
+        subtitleStatus = ""
         if (track == null) return
-        scope.launch {
-            val text = runCatching { client()?.subtitleText(track.url) }.getOrNull() ?: return@launch
-            if (subtitleId == track.id) cues = CueTrack(SubtitleParser.parse(text), track.bilingual)
+        val shortDrama = session?.source == Mode.PINEDRAMA
+        subtitleJob = scope.launch {
+            val core = client() ?: return@launch
+            try {
+                if (shortDrama && pairedTrack != null && pairedTrack.url != track.url) {
+                    subtitleStatus = "正在加载中英双语字幕…"
+                    val (firstRaw, secondRaw) = coroutineScope {
+                        val a = async { core.dramaSubtitleText(track.url) }
+                        val b = async { core.dramaSubtitleText(pairedTrack.url) }
+                        a.await() to b.await()
+                    }
+                    val merged = withContext(Dispatchers.Default) {
+                        val firstCues = SubtitleParser.parse(firstRaw)
+                        val secondCues = SubtitleParser.parse(secondRaw)
+                        if (isChineseSubtitle(track.lang)) mergeBilingualCues(firstCues, secondCues)
+                        else mergeBilingualCues(secondCues, firstCues)
+                    }
+                    if (merged.isEmpty()) {
+                        subtitleStatus = "当前轨道没有可读取的字幕"
+                        return@launch
+                    }
+                    cues = CueTrack(merged, true)
+                    subtitleStatus = "已开启中英双语字幕（官方双轨）"
+                    return@launch
+                }
+                val text = if (shortDrama) core.dramaSubtitleText(track.url) else core.subtitleText(track.url)
+                val original = withContext(Dispatchers.Default) { SubtitleParser.parse(text) }
+                if (shortDrama && original.isEmpty()) {
+                    subtitleStatus = "当前轨道没有可读取的字幕"
+                    return@launch
+                }
+                cues = CueTrack(original, track.bilingual)
+                if (!shortDrama) return@launch
+                subtitleStatus = "正在翻译中英双语字幕…"
+                val cacheKey = "${track.lang}:zh-en" to original
+                val translated = translatedSubtitles.get(cacheKey) ?: translateSubtitleCues(original, track.lang) {
+                    core.translateDramaSubtitles(it)
+                }.also { translatedSubtitles.put(cacheKey, it) }
+                cues = CueTrack(translated, true)
+                subtitleStatus = "已开启中英双语字幕"
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (shortDrama) {
+                    subtitleStatus = if (cues == null) "原字幕无法读取" else "中英双语翻译暂不可用"
+                }
+            }
         }
     }
 
@@ -489,12 +576,180 @@ class PlaybackController(
                 DanmakuMode.NONE -> Unit
             }
         }
-        val track = if (prefs.subtitlesEnabled) {
-            s.subtitles.firstOrNull { it.bilingual == prefs.subtitlesBilingual } ?: s.subtitles.firstOrNull()
+        if (prefs.subtitlesEnabled && s.source == Mode.PINEDRAMA) {
+            val zhTrack = s.subtitles.firstOrNull {
+                isChineseSubtitle(it.lang) && (it.lang.contains("cn", ignoreCase = true) || it.lang.contains("hans", ignoreCase = true))
+            } ?: s.subtitles.firstOrNull { isChineseSubtitle(it.lang) }
+            val enTrack = s.subtitles.firstOrNull { isEnglishSubtitle(it.lang) }
+            if (zhTrack != null && enTrack != null) {
+                selectSubtitle(zhTrack, enTrack)
+            } else {
+                val track = enTrack ?: zhTrack ?: s.subtitles.firstOrNull()
+                if (track != null) {
+                    selectSubtitle(track)
+                } else {
+                    loadCloudBilingualSubtitles(s)
+                }
+            }
+        } else if (prefs.subtitlesEnabled) {
+            val track = s.subtitles.firstOrNull { it.bilingual == prefs.subtitlesBilingual } ?: s.subtitles.firstOrNull()
+            selectSubtitle(track)
         } else {
-            null
+            selectSubtitle(null)
         }
-        selectSubtitle(track)
+    }
+
+    private fun parseShortDramaKey(session: PlaySession): Triple<String, String, String>? {
+        val parts = session.id.split(':')
+        if (parts.size < 3) return null
+        val provider = parts[0].trim()
+        val lang = parts[1].trim().ifBlank { "en" }
+        val seriesId = parts.drop(2).joinToString(":").trim()
+        if (provider.isEmpty() || seriesId.isEmpty()) return null
+        return Triple(provider, lang, seriesId)
+    }
+
+    /**
+     * Loads exact-timestamp bilingual subtitles from the server's Groq Whisper pipeline (0ms lag
+     * once cached/prefetched), using on-device OCR only as a temporary bridge for the first few
+     * seconds on a cold Episode 1 and automatically prefetching Episode N+1 in the background.
+     */
+    private fun loadCloudBilingualSubtitles(s: PlaySession) {
+        subtitleJob?.cancel()
+        prefetchSubtitleJob?.cancel()
+        stopLiveSubtitleOcr()
+        subtitleId = "cloud-bilingual"
+        cues = null
+        val key = parseShortDramaKey(s)
+        if (key == null) {
+            startLiveSubtitleOcr()
+            return
+        }
+        val (provider, lang, seriesId) = key
+        val episodeId = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex }?.id
+            ?: (s.currentEpisodeIndex + 1).toString()
+        val activeSessionId = s.sessionId
+
+        // Instant 0ms path when already prefetched in RAM!
+        val cached = client()?.cachedShortDramaSubtitles(provider, seriesId, episodeId, lang)
+        if (!cached.isNullOrEmpty()) {
+            cues = CueTrack(cached, true)
+            subtitleStatus = "已开启云端精准中英双语字幕（0 延迟）"
+            prefetchNextShortDramaSubtitles(s, provider, lang, seriesId)
+            return
+        }
+
+        // Bridge the ~4-6s cold generation with on-device OCR so the user sees subtitles immediately.
+        startLiveSubtitleOcr()
+        subtitleStatus = "正在生成云端精准双语字幕…"
+        subtitleJob = scope.launch {
+            val core = client() ?: return@launch
+            try {
+                val cloudCues = core.fetchShortDramaBilingualSubtitles(provider, seriesId, episodeId, lang)
+                if (session?.sessionId != activeSessionId) return@launch
+                if (cloudCues.isNotEmpty()) {
+                    stopLiveSubtitleOcr()
+                    cues = CueTrack(cloudCues, true)
+                    subtitleStatus = "已开启云端精准中英双语字幕（0 延迟）"
+                    prefetchNextShortDramaSubtitles(s, provider, lang, seriesId)
+                } else {
+                    subtitleStatus = "已开启实时画面双语字幕"
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                if (session?.sessionId == activeSessionId) {
+                    subtitleStatus = "已开启实时画面双语字幕（云端暂不可用）"
+                }
+            }
+        }
+    }
+
+    private fun prefetchNextShortDramaSubtitles(
+        s: PlaySession,
+        provider: String,
+        lang: String,
+        seriesId: String,
+    ) {
+        val nextEp = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex + 1 } ?: return
+        val core = client() ?: return
+        if (core.cachedShortDramaSubtitles(provider, seriesId, nextEp.id, lang) != null) return
+        prefetchSubtitleJob?.cancel()
+        prefetchSubtitleJob = scope.launch {
+            delay(2_000)
+            runCatching {
+                core.fetchShortDramaBilingualSubtitles(provider, seriesId, nextEp.id, lang)
+            }
+        }
+    }
+
+    private fun stopLiveSubtitleOcr() {
+        liveOcrJob?.cancel()
+        liveOcrJob = null
+        liveSubtitleLines = emptyList()
+    }
+
+    private fun startLiveSubtitleOcr() {
+        stopLiveSubtitleOcr()
+        val activeSession = session ?: return
+        val activeSessionId = activeSession.sessionId
+        val sourceLang = activeSession.id.split(':').getOrNull(1).orEmpty().ifBlank { "en" }
+        subtitleStatus = "已开启实时画面双语字幕"
+        val ocr = liveOcr ?: LiveSubtitleOcr().also { liveOcr = it }
+        liveOcrJob = scope.launch {
+            var lastRaw = ""
+            var emptyStreak = 0
+            var shownAtMs = 0L
+            while (isActive && session?.sessionId == activeSessionId) {
+                if (!settings().subtitlesEnabled) {
+                    if (liveSubtitleLines.isNotEmpty()) liveSubtitleLines = emptyList()
+                    delay(400)
+                    continue
+                }
+                if (!isPlaying) {
+                    delay(250)
+                    continue
+                }
+                val surfaceView = videoSurfaceRef?.get()
+                if (surfaceView == null) {
+                    delay(250)
+                    continue
+                }
+                val recognized = runCatching { ocr.recognizeSubtitle(surfaceView) }.getOrNull()
+                if (recognized.isNullOrBlank()) {
+                    emptyStreak++
+                    val elapsed = SystemClock.elapsedRealtime() - shownAtMs
+                    if (emptyStreak >= 6 && elapsed >= 1_400L && liveSubtitleLines.isNotEmpty()) {
+                        liveSubtitleLines = emptyList()
+                        lastRaw = ""
+                    }
+                    delay(220)
+                    continue
+                }
+                emptyStreak = 0
+                if (lastRaw.isNotEmpty() && LiveSubtitleOcr.isSimilar(recognized, lastRaw)) {
+                    delay(220)
+                    continue
+                }
+                lastRaw = recognized
+                val core = client()
+                if (core != null) {
+                    val pair = runCatching { core.translateLiveSubtitleBilingual(recognized, sourceLang) }.getOrNull()
+                    if (session?.sessionId == activeSessionId && pair != null) {
+                        val (zh, en) = pair
+                        val lines = buildList {
+                            if (zh.isNotBlank()) add(zh)
+                            if (en.isNotBlank() && !en.equals(zh, ignoreCase = true)) add(en)
+                        }
+                        if (lines.isNotEmpty()) {
+                            liveSubtitleLines = lines
+                            shownAtMs = SystemClock.elapsedRealtime()
+                        }
+                    }
+                }
+                delay(180)
+            }
+        }
     }
 
     /** VOD danmaku come in 6-minute segments (`seg` = position / 360 s). */

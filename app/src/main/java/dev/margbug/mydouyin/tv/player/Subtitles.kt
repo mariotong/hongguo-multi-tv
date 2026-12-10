@@ -1,5 +1,11 @@
 package dev.margbug.mydouyin.tv.player
 
+import java.io.IOException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
 /** One timed caption; a bilingual cue carries one line per language, primary first. */
 data class Cue(val startMs: Long, val endMs: Long, val lines: List<String>)
 
@@ -57,4 +63,94 @@ class CueTrack(private val cues: List<Cue>, private val bilingual: Boolean) {
     }
 
     val all: List<Cue> get() = cues
+}
+
+internal fun isChineseSubtitle(language: String): Boolean =
+    language.substringBefore('-').lowercase() in setOf("zh", "cmn", "yue", "zho", "chi")
+
+internal fun isEnglishSubtitle(language: String): Boolean =
+    language.substringBefore('-').lowercase() in setOf("en", "eng")
+
+/** Pairs official Chinese and English subtitle tracks by timestamp overlap into bilingual cues. */
+internal fun mergeBilingualCues(zhCues: List<Cue>, enCues: List<Cue>): List<Cue> {
+    if (zhCues.isEmpty()) return enCues
+    if (enCues.isEmpty()) return zhCues
+    val out = ArrayList<Cue>(enCues.size)
+    var zhCursor = 0
+    for (en in enCues) {
+        val enText = en.lines.joinToString(" ").trim()
+        val start = en.startMs
+        val end = en.endMs
+        val mid = (start + end) / 2L
+        while (zhCursor < zhCues.size && zhCues[zhCursor].endMs < start - 800L) zhCursor++
+        var bestZh = ""
+        var bestScore = Long.MIN_VALUE
+        var scan = zhCursor
+        while (scan < zhCues.size && zhCues[scan].startMs <= end + 800L) {
+            val z = zhCues[scan]
+            val overlap = minOf(end, z.endMs) - maxOf(start, z.startMs)
+            val zMid = (z.startMs + z.endMs) / 2L
+            val dist = kotlin.math.abs(mid - zMid)
+            val score = overlap * 10L - dist
+            if ((overlap > 0L || dist <= 700L) && score > bestScore) {
+                bestScore = score
+                bestZh = z.lines.joinToString(" ").trim()
+            }
+            scan++
+        }
+        val lines = buildList {
+            if (bestZh.isNotEmpty()) add(bestZh)
+            if (enText.isNotEmpty() && !enText.equals(bestZh, ignoreCase = true)) add(enText)
+        }
+        if (lines.isNotEmpty()) out += Cue(start, end, lines)
+    }
+    return out
+}
+
+internal suspend fun translateSubtitleCues(
+    cues: List<Cue>,
+    language: String,
+    translate: suspend (String) -> List<String>,
+): List<Cue> {
+    val result = cues.toMutableList()
+    val pending = mutableListOf<Pair<Int, String>>()
+    var characters = 0
+    val source = language.substringBefore('-').lowercase().takeIf { it.matches(Regex("[a-z]{2,3}")) && it != "und" }
+
+    suspend fun sendBatch() {
+        if (pending.isEmpty()) return
+        val body = buildJsonObject {
+            put("target", "zh-en")
+            if (source != null) put("source", source)
+            put("text", JsonArray(pending.map { JsonPrimitive(it.second) }))
+        }.toString()
+        val translated = translate(body)
+        if (translated.size != pending.size) throw IOException("字幕翻译结果数量不匹配")
+        pending.zip(translated).forEach { (entry, translation) ->
+            val parts = translation.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.isNotEmpty()) {
+                val cue = cues[entry.first]
+                val lines = if (parts.size >= 2) {
+                    listOf(parts[0], parts.drop(1).joinToString(" "))
+                } else {
+                    val only = parts[0]
+                    val orig = cue.lines.joinToString(" ").trim()
+                    if (orig.isNotEmpty() && !orig.equals(only, ignoreCase = true)) listOf(only, orig) else listOf(only)
+                }
+                result[entry.first] = cue.copy(lines = lines)
+            }
+        }
+        pending.clear()
+        characters = 0
+    }
+
+    cues.forEachIndexed { index, cue ->
+        val text = cue.lines.joinToString(" ").trim()
+        if (text.length !in 1..1000) return@forEachIndexed
+        if (characters + text.length > 1000 || pending.size == 32) sendBatch()
+        pending += index to text
+        characters += text.length
+    }
+    sendBatch()
+    return result
 }

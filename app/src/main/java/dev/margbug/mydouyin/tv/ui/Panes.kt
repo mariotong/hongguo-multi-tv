@@ -34,9 +34,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
@@ -66,19 +72,72 @@ fun SearchPane(vm: AppViewModel) {
         return
     }
     val s = vm.search
+    val isOverseas = vm.mode == Mode.PINEDRAMA
+    val accent = LocalAccent.current
+    val focus = LocalFocusManager.current
     Row(Modifier.fillMaxSize().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
-        Column(Modifier.width(264.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            val shown = when (s.layout) {
-                KeyboardLayout.T9 -> if (s.t9Digits.isEmpty()) "按数字键选首字母" else s.t9Digits.map { T9.KEYS[it.toString()].orEmpty().ifEmpty { it.toString() } }.joinToString(" ")
-                KeyboardLayout.LETTERS -> s.text.ifEmpty { "输入拼音首字母或英文" }
+        Column(Modifier.width(274.dp).focusRestorer(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (s.layout == KeyboardLayout.T9) {
+                val shown = if (s.t9Digits.isEmpty()) "按数字键选首字母" else s.t9Digits.map { T9.KEYS[it.toString()].orEmpty().ifEmpty { it.toString() } }.joinToString(" ")
+                Text(
+                    shown,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (s.t9Digits.isEmpty()) TvColors.textFaint else TvColors.text,
+                    maxLines = 1,
+                    modifier = Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(10.dp)).padding(14.dp),
+                )
+            } else {
+                BasicTextField(
+                    value = s.text,
+                    onValueChange = vm::setSearchText,
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.titleMedium.copy(color = TvColors.text),
+                    cursorBrush = SolidColor(accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { vm.submitSearch(s.text) }),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(TvColors.surface, RoundedCornerShape(10.dp))
+                        .padding(14.dp)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (ev.key) {
+                                Key.DirectionDown -> {
+                                    focus.moveFocus(FocusDirection.Down)
+                                    true
+                                }
+                                Key.DirectionUp -> {
+                                    focus.moveFocus(FocusDirection.Up)
+                                    true
+                                }
+                                Key.DirectionRight -> {
+                                    focus.moveFocus(FocusDirection.Right)
+                                    true
+                                }
+                                Key.DirectionLeft -> {
+                                    focus.moveFocus(FocusDirection.Left)
+                                    true
+                                }
+                                Key.Enter, Key.NumPadEnter -> {
+                                    if (s.text.isNotBlank()) vm.submitSearch(s.text)
+                                    true
+                                }
+                                else -> false
+                            }
+                        },
+                    decorationBox = { field ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (s.text.isEmpty()) Text(
+                                if (isOverseas) "输入中英文剧名（如 BL / 复仇）" else "输入拼音首字母或英文",
+                                color = TvColors.textFaint,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                            )
+                            field()
+                        }
+                    },
+                )
             }
-            Text(
-                shown,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (s.text.isEmpty() && s.t9Digits.isEmpty()) TvColors.textFaint else TvColors.text,
-                maxLines = 1,
-                modifier = Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(10.dp)).padding(14.dp),
-            )
             val keys = if (s.layout == KeyboardLayout.T9) T9.KEYS.keys.toList() else LETTER_KEYS
             val perRow = if (s.layout == KeyboardLayout.T9) 3 else 6
             keys.chunked(perRow).forEach { row ->
@@ -86,7 +145,7 @@ fun SearchPane(vm: AppViewModel) {
                     row.forEach { k ->
                         TvSurface(
                             onClick = { vm.typeKey(k) },
-                            modifier = Modifier.size(width = if (perRow == 3) 82.dp else 37.dp, height = if (perRow == 3) 54.dp else 37.dp),
+                            modifier = Modifier.size(width = if (perRow == 3) 84.dp else 38.dp, height = if (perRow == 3) 54.dp else 37.dp),
                             shape = RoundedCornerShape(8.dp),
                         ) {
                             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -98,13 +157,18 @@ fun SearchPane(vm: AppViewModel) {
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (s.layout == KeyboardLayout.LETTERS) PillButton("空格", { vm.typeKey("␣") })
                 PillButton("⌫", vm::backspace)
                 PillButton("清空", vm::clearInput)
                 PillButton(if (s.layout == KeyboardLayout.T9) "A–Z" else "T9", vm::toggleKeyboard)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (s.layout == KeyboardLayout.LETTERS) PillButton("搜索", { vm.submitSearch(s.text) }, selected = true)
-                PillButton("手机输入", vm::openPhoneRemote, leading = "📱")
+                PillButton("搜索", { vm.submitSearch(s.text) }, selected = true)
+                if (isOverseas) {
+                    PillButton(vm.dramaTranslateMode.label, { vm.toggleDramaTranslate() }, selected = vm.dramaTranslateMode != dev.margbug.mydouyin.tv.core.DramaTranslateMode.OFF)
+                } else {
+                    PillButton("手机输入", vm::openPhoneRemote, leading = "📱")
+                }
             }
         }
         val candidates = vm.candidates()
@@ -127,7 +191,7 @@ fun SearchPane(vm: AppViewModel) {
         }
         Box(Modifier.weight(1f).fillMaxHeight()) {
             when (val r = s.results) {
-                null -> StatusMessage("挑一个词，或者用手机扫码输入")
+                null -> StatusMessage(if (isOverseas) "搜索全部 17 个海外短剧平台（支持中英文）" else "挑一个词，或者用手机扫码输入")
                 Load.Loading -> StatusMessage("正在搜索「${s.submitted}」…")
                 is Load.Failed -> ErrorPane(vm, r.error) { vm.submitSearch(s.submitted) }
                 is Load.Ready -> CompositionLocalProvider(LocalBringIntoViewSpec provides PivotSpec(0.4f)) {
@@ -141,8 +205,15 @@ fun SearchPane(vm: AppViewModel) {
 }
 
 private fun LazyListScope.searchResultItems(vm: AppViewModel, query: String, result: SearchResponse) {
-    item { Text("「$query」的结果", style = MaterialTheme.typography.titleLarge, color = TvColors.text) }
-    items(result.sections, key = { it.source.id }) { section ->
+    val total = result.sections.sumOf { it.items.size }
+    item {
+        Text(
+            if (total > 0) "「$query」的结果 · 共 $total 条" else "「$query」的结果",
+            style = MaterialTheme.typography.titleLarge,
+            color = TvColors.text,
+        )
+    }
+    items(result.sections, key = { "${it.source.id}:${it.label}" }) { section ->
         Column {
             SectionTitle("${section.label} · ${section.items.size}")
             if (section.error.isNotEmpty()) {
@@ -161,6 +232,7 @@ private fun LazyListScope.searchResultItems(vm: AppViewModel, query: String, res
 @Composable
 private fun TouchSearchPane(vm: AppViewModel) {
     val state = vm.search
+    val isOverseas = vm.mode == Mode.PINEDRAMA
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
     val accent = LocalAccent.current
@@ -175,6 +247,7 @@ private fun TouchSearchPane(vm: AppViewModel) {
         Row(
             Modifier.fillMaxWidth().background(TvColors.surface, RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             BasicTextField(
                 value = state.text,
@@ -187,11 +260,16 @@ private fun TouchSearchPane(vm: AppViewModel) {
                 keyboardActions = KeyboardActions(onSearch = { submit(state.text) }),
                 decorationBox = { field ->
                     Box(contentAlignment = Alignment.CenterStart) {
-                        if (state.text.isEmpty()) Text("搜索视频、剧集或作者", color = TvColors.textDim, style = MaterialTheme.typography.bodyLarge)
+                        if (state.text.isEmpty()) Text(
+                            if (isOverseas) "搜索全部 17 个海外短剧平台（支持中英文）" else "搜索视频、剧集或作者",
+                            color = TvColors.textDim,
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
                         field()
                     }
                 },
             )
+            if (isOverseas) PillButton(vm.dramaTranslateMode.label, { vm.toggleDramaTranslate() }, selected = vm.dramaTranslateMode != dev.margbug.mydouyin.tv.core.DramaTranslateMode.OFF)
             if (state.text.isNotEmpty()) PillButton("清空", vm::clearInput)
             PillButton("搜索", { submit(state.text) }, selected = true)
         }
@@ -330,7 +408,7 @@ fun SettingsPane(vm: AppViewModel) {
             item { SettingRow("TikTok 地区", s.tiktokRegion) { set { it.copy(tiktokRegion = cycle(listOf("US", "JP", "GB", "SG", "TW", "KR", "DE"), it.tiktokRegion)) } } }
             item { SettingRow("启动时进入", vm.modeInfo(s.defaultMode).label) { set { it.copy(defaultMode = cycle(Mode.entries, it.defaultMode)) } } }
             item { SettingsHeader("账号") }
-            items(Mode.entries.filter { it != Mode.TVBOX }, key = { "acct-${it.id}" }) { m -> // MyTV has no account
+            items(Mode.entries.filter { it != Mode.TVBOX && it != Mode.PINEDRAMA }, key = { "acct-${it.id}" }) { m ->
                 val st = vm.auth.modes[m.id]
                 val info = vm.modeInfo(m)
                 val signedIn = st?.signedIn ?: info.signedIn

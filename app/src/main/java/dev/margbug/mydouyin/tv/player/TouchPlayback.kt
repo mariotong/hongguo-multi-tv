@@ -59,7 +59,10 @@ internal fun TouchPlayerSurface(pb: PlaybackController, modifier: Modifier, crop
             setEnableComposeSurfaceSyncWorkaround(true)
         } },
         modifier = modifier,
-        onRelease = { it.player = null },
+        onRelease = {
+            pb.detachVideoSurface(it.videoSurfaceView as? android.view.SurfaceView)
+            it.player = null
+        },
         update = { view ->
             view.resizeMode = when (pb.frameMode) {
                 VideoFrameMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -67,6 +70,7 @@ internal fun TouchPlayerSurface(pb: PlaybackController, modifier: Modifier, crop
                 VideoFrameMode.FIT -> if (crop) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
             }
             view.player = pb.player
+            pb.attachVideoSurface(view.videoSurfaceView as? android.view.SurfaceView)
         },
     )
 }
