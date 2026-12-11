@@ -173,7 +173,7 @@ class CoreClient(
                         }.getOrNull()
                         val message = when (response.code) {
                             403 -> when (error?.optString("error")) {
-                                "episode_not_available" -> "此集需要片源授权"
+                                "episode_not_available" -> "此集暂无可播放片源"
                                 "apishort_key_required" -> "服务端未配置海外短剧片源 Key"
                                 "apishort_key_rejected" -> "服务端海外短剧片源 Key 无效"
                                 else -> "红果 OpenAPI Key 无效或没有此接口的权限"

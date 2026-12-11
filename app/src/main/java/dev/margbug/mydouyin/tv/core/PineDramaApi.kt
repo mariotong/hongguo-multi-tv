@@ -193,7 +193,7 @@ internal class PineDramaApi(
         val episodes = response.optJSONArray("episodes").objects().mapNotNull { row ->
             val number = row.optInt("number").takeIf { it in 1..10000 } ?: return@mapNotNull null
             val title = row.optString("title").ifBlank {
-                if (row.optBoolean("available", true)) "第 $number 集" else "第 $number 集 · 需授权"
+                if (row.optBoolean("available", true)) "第 $number 集" else "第 $number 集 · 暂无片源"
             }
             Episode(number - 1, "$number", title)
         }.distinctBy { it.index }.sortedBy { it.index }
