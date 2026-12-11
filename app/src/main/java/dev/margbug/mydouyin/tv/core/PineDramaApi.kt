@@ -129,13 +129,14 @@ internal class PineDramaApi(
         cursor: String,
         category: String?,
     ): FeedPage {
-        val page = cursor.toIntOrNull()?.coerceIn(1, 1000) ?: 1
+        val maxPage = if (channel == "all") 999_999 else 1000
+        val page = cursor.toIntOrNull()?.coerceIn(1, maxPage) ?: 1
         val params = mutableMapOf("channel" to channel, "lang" to lang, "page" to "$page")
         if (!category.isNullOrBlank()) params["category"] = category
         val response = gateway(listOf(studio.id, "browse"), params)
         val rawItems = response.optJSONArray("items").objects().mapNotNull(::parseCard).distinctBy { it.id }
         val items = translateCards(rawItems)
-        val next = response.optInt("nextPage", 0).takeIf { response.optBoolean("hasMore") && it in (page + 1)..1000 }
+        val next = response.optInt("nextPage", 0).takeIf { response.optBoolean("hasMore") && it in (page + 1)..maxPage }
         return FeedPage(
             items = items,
             nextCursor = next?.toString().orEmpty(),
