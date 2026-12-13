@@ -21,6 +21,10 @@ Paired with **[hongguo-multi-tv-openapi](https://github.com/mariotong/hongguo-mu
 
 ![Mode Picker](docs/screenshots/01-mode-picker.png)
 
+| Overseas dramas: All | Overseas dramas: bilingual subtitles |
+| :---: | :---: |
+| ![Overseas All](docs/screenshots/11-overseas-all.png) | ![Bilingual subtitles](docs/screenshots/15-overseas-player.png) |
+
 ## Key Highlights
 
 - **7 Platforms in One App**: Hongguo Short Dramas & Comics (`Grid` + `Immersive Feed` modes), Douyin, Bilibili, YouTube, TikTok, Renren Video, and MyTV (TVBox subscriptions, live TV channels, WebDAV / OpenList cloud drives).
