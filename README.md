@@ -82,17 +82,13 @@ flowchart LR
 
 ### 2. 海外短剧（17 个平台，中英双语）
 
-| 「全部」：每个平台的完整片单，可以一直往下翻，标题中英双语 | 「Gay」：跨平台 BL 片单，同一部剧只显示一份 |
+| 「全部」：每个平台的完整片单，可以一直往下翻，标题中英双语 | 「历史观看」：服务端记录，不用登录，角标显示看到第几集 |
 | :---: | :---: |
-| ![海外短剧全部](docs/screenshots/11-overseas-all.png) | ![海外短剧 Gay](docs/screenshots/12-overseas-gay.png) |
+| ![海外短剧全部](docs/screenshots/11-overseas-all.png) | ![历史观看](docs/screenshots/13-overseas-history.png) |
 
-| 「历史观看」：服务端记录，不用登录，角标显示看到第几集 | 剧集详情：标签、简介中英对照，分集选择 |
+| 剧集详情：标签、简介中英对照，分集选择 | 双语字幕：英文在上、字号较大，中文在下；没有软字幕时由服务端识别语音生成，每条一句 |
 | :---: | :---: |
-| ![历史观看](docs/screenshots/13-overseas-history.png) | ![海外短剧详情](docs/screenshots/14-overseas-detail.png) |
-
-| 双语字幕：英文在上、字号较大，中文在下；没有软字幕时由服务端识别语音生成，每条一句 |
-| :---: |
-| <img src="docs/screenshots/15-overseas-player.png" width="72%" alt="海外短剧双语字幕" /> |
+| ![海外短剧详情](docs/screenshots/14-overseas-detail.png) | ![海外短剧双语字幕](docs/screenshots/15-overseas-player.png) |
 
 ### 3. 沉浸式短剧播放器与 5 键遥控器全功能抽屉
 
