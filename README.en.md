@@ -24,6 +24,13 @@ Paired with **[hongguo-multi-tv-openapi](https://github.com/mariotong/hongguo-mu
 ## Key Highlights
 
 - **7 Platforms in One App**: Hongguo Short Dramas & Comics (`Grid` + `Immersive Feed` modes), Douyin, Bilibili, YouTube, TikTok, Renren Video, and MyTV (TVBox subscriptions, live TV channels, WebDAV / OpenList cloud drives).
+- **Overseas Short Dramas**: 17 APIShort platforms (PineDrama, DramaBox, ReelShort, NetShort, DramaWave, GoodShort, StardustTV, …) behind the Hongguo OpenAPI short-drama gateway. Tabs:
+  - **All**: an endless feed per platform.
+  - **Gay**: a cross-platform list of about 2,600 BL dramas, one entry per drama.
+  - **Watch history**: kept on the server, no login needed.
+  - Each platform's own feeds.
+
+  Search covers every platform at once, and Chinese keywords are translated first. Subtitles are bilingual: English on top in larger type, Chinese below. Episodes without subtitle tracks are transcribed on the server with Groq Whisper, one sentence per cue.
 - **Sub-100ms Transitions**: Dual-track prefetching (next episode + next drama in feed) with leading media segment preloading and a bounded 12 MB buffer budget tailored for low-RAM TV boxes.
 - **Exact Episode & Second Resume**: Saves playback position every 5 seconds and on pause/switch/exit; resumes unfinished episodes to the exact second or advances automatically to the next episode.
 - **Minimalist 5-Key Remote + Touch Adaptive**: Full episode grid, live per-episode comments, series info sheet, playback speed (`0.75×–2×`), quality, danmaku, aspect ratio, and sleep timer—all reachable with D-Pad + OK + Back (no physical `MENU` button required), plus full touch gestures on tablets.
