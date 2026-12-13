@@ -141,6 +141,15 @@ class OverlaySchedulingTest {
     }
 
     @Test
+    fun bilingualCueShowsEnglishOnTopAndChineseAloneWhenBilingualIsOff() {
+        val track = CueTrack(listOf(Cue(1_000, 2_000, listOf("Who are you?", "你是谁？"), primary = 1)), bilingual = true)
+        assertEquals(listOf("Who are you?", "你是谁？"), track.linesAt(1_500, showBoth = true))
+        assertEquals(listOf("你是谁？"), track.linesAt(1_500, showBoth = false))
+        val merged = mergeBilingualCues(listOf(Cue(1_000, 2_000, listOf("你好"))), listOf(Cue(1_000, 2_000, listOf("Hello"))))
+        assertEquals(listOf(Cue(1_000, 2_000, listOf("Hello", "你好"), primary = 1)), merged)
+    }
+
+    @Test
     fun srtWithCommasAndOverlappingCues() {
         val srt = "\uFEFF1\r\n00:00:01,000 --> 00:00:04,000\r\n{\\an8}上方\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\n下方\r\n"
         val track = CueTrack(SubtitleParser.parse(srt), bilingual = false)

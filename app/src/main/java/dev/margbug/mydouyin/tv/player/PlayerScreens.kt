@@ -213,7 +213,7 @@ fun SubtitleLayer(pb: PlaybackController, settings: TvSettings, modifier: Modifi
         timedLines
     } else {
         val live = pb.liveSubtitleLines
-        if (settings.subtitlesBilingual) live else live.take(1)
+        if (settings.subtitlesBilingual) live else live.takeLast(1)
     }
     if (lines.isEmpty()) return
     Column(
@@ -224,13 +224,15 @@ fun SubtitleLayer(pb: PlaybackController, settings: TvSettings, modifier: Modifi
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         lines.forEachIndexed { i, line ->
+            // Bilingual: English on top in the larger type, Chinese underneath.
+            val top = i == 0
             Text(
                 line,
                 textAlign = TextAlign.Center,
                 style = TextStyle(
-                    fontSize = (if (i == 0) 24f else 18f).times(settings.subtitleFontScale).sp,
-                    color = if (i == 0) Color.White else Color(0xFFDCE1EA),
-                    fontWeight = if (i == 0) FontWeight.SemiBold else FontWeight.Normal,
+                    fontSize = (if (lines.size == 1) 24f else if (top) 26f else 21f).times(settings.subtitleFontScale).sp,
+                    color = if (top) Color.White else Color(0xFFE6EAF0),
+                    fontWeight = if (top) FontWeight.SemiBold else FontWeight.Medium,
                     shadow = Shadow(Color.Black, Offset(2f, 2f), 4f),
                 ),
             )

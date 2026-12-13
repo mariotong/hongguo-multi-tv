@@ -738,8 +738,8 @@ class PlaybackController(
                     if (session?.sessionId == activeSessionId && pair != null) {
                         val (zh, en) = pair
                         val lines = buildList {
-                            if (zh.isNotBlank()) add(zh)
                             if (en.isNotBlank() && !en.equals(zh, ignoreCase = true)) add(en)
+                            if (zh.isNotBlank()) add(zh)
                         }
                         if (lines.isNotEmpty()) {
                             liveSubtitleLines = lines

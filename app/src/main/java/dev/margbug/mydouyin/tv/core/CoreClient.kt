@@ -420,11 +420,12 @@ class CoreClient(
             if (startMs < 0L || endMs <= startMs) continue
             val zh = item.optString("zh").trim()
             val orig = item.optString("orig").trim()
+            // English (original) on top, Chinese below; Chinese stays the single line when bilingual is off.
             val lines = buildList {
-                if (zh.isNotEmpty()) add(zh)
                 if (orig.isNotEmpty() && !orig.equals(zh, ignoreCase = true)) add(orig)
+                if (zh.isNotEmpty()) add(zh)
             }
-            if (lines.isNotEmpty()) cues += dev.margbug.mydouyin.tv.player.Cue(startMs, endMs, lines)
+            if (lines.isNotEmpty()) cues += dev.margbug.mydouyin.tv.player.Cue(startMs, endMs, lines, primary = lines.size - 1)
         }
         if (cues.isNotEmpty()) shortDramaCueCache.put(cacheKey, cues)
         return cues

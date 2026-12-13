@@ -7,7 +7,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** One timed caption; a bilingual cue carries one line per language, primary first. */
-data class Cue(val startMs: Long, val endMs: Long, val lines: List<String>)
+/** [primary] is the line shown alone when bilingual display is off (the Chinese one for bilingual cues). */
+data class Cue(val startMs: Long, val endMs: Long, val lines: List<String>, val primary: Int = 0)
 
 /** Parses WebVTT and SRT (the core serves either, contract §6 `/api/v1/subtitle`). */
 object SubtitleParser {
@@ -55,7 +56,7 @@ class CueTrack(private val cues: List<Cue>, private val bilingual: Boolean) {
         var scanned = 0
         while (j >= 0 && scanned < 8) {
             val c = cues[j]
-            if (positionMs < c.endMs) out.addAll(0, if (bilingual && !showBoth) c.lines.take(1) else c.lines)
+            if (positionMs < c.endMs) out.addAll(0, if (bilingual && !showBoth) listOfNotNull(c.lines.getOrNull(c.primary) ?: c.lines.firstOrNull()) else c.lines)
             j--
             scanned++
         }
@@ -99,10 +100,10 @@ internal fun mergeBilingualCues(zhCues: List<Cue>, enCues: List<Cue>): List<Cue>
             scan++
         }
         val lines = buildList {
-            if (bestZh.isNotEmpty()) add(bestZh)
             if (enText.isNotEmpty() && !enText.equals(bestZh, ignoreCase = true)) add(enText)
+            if (bestZh.isNotEmpty()) add(bestZh)
         }
-        if (lines.isNotEmpty()) out += Cue(start, end, lines)
+        if (lines.isNotEmpty()) out += Cue(start, end, lines, primary = lines.size - 1)
     }
     return out
 }
